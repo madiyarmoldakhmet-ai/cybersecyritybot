@@ -12,6 +12,7 @@ ARG INSTALL_OLLAMA=false
 ENV PYTHONUNBUFFERED=1 \
     HOME=/home/guardian \
     SEMGREP_SEND_METRICS=off \
+    CORS_ALLOW_ORIGINS="https://commit-guardian.onrender.com,http://localhost:8000,http://127.0.0.1:8000" \
     PORT=8000
 # git: repo cloning · fonts-dejavu-core: Cyrillic PDF reports
 RUN apt-get update \

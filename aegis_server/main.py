@@ -217,48 +217,50 @@ async def scan_repo_http(req: ScanRequest):
             err_body.update(challenge_info)
         return JSONResponse(status_code=403, content=err_body)
 
+    scan_sem, _ = _get_scan_primitives()
     scan_uuid = uuid.uuid4().hex[:12]
     repo_dir = SCANS_DIR / f"repo_{scan_uuid}"
-    try:
-        clone_token = (req.github_token or "").strip() or (settings.github_token or "")
-        outcome = await clone_repo_resilient(repo_name, repo_dir, token=clone_token)
-        if not outcome.success:
-            return JSONResponse(
-                status_code=502,
-                content={"error": outcome.error or f"Не удалось клонировать репозиторий {repo_name}."},
-            )
+    async with scan_sem:
+        try:
+            clone_token = (req.github_token or "").strip() or (settings.github_token or "")
+            outcome = await clone_repo_resilient(repo_name, repo_dir, token=clone_token)
+            if not outcome.success:
+                return JSONResponse(
+                    status_code=502,
+                    content={"error": outcome.error or f"Не удалось клонировать репозиторий {repo_name}."},
+                )
 
-        commit_sha, branch, author, commits = await _extract_git_metadata(
-            repo_dir,
-            fallback_sha=scan_uuid,
-            fallback_branch="main",
-            fallback_author=auth_actor,
-            repo_name=repo_name,
-            token=clone_token,
-        )
-        scanner = SASTScanner(event_bus=ScanEventBus(scan_id=scan_uuid))
-        result = await scanner.scan(repo_dir)
-        artifacts = await finalize_scan_audit(
-            result,
-            repo_name=repo_name,
-            commit_sha=commit_sha,
-            branch=branch,
-            author=author,
-            commit_url=f"https://github.com/{repo_name}/commit/{commit_sha}" if len(commit_sha) == 40 else None,
-        )
-        payload = _build_scan_payload(
-            result, repo_name, artifacts, commit_sha=commit_sha, branch=branch, author=author, commits=commits
-        )
-        payload.update({
-            "authorship_verified": auth_verified,
-            "authorship_status": auth_status,
-            "authorship_actor": auth_actor,
-            "can_create_pr": can_create_pr,
-        })
-        return payload
-    finally:
-        shutil.rmtree(repo_dir, ignore_errors=True)
-        logger.info("Код удалён с сервера")
+            commit_sha, branch, author, commits = await _extract_git_metadata(
+                repo_dir,
+                fallback_sha=scan_uuid,
+                fallback_branch="main",
+                fallback_author=auth_actor,
+                repo_name=repo_name,
+                token=clone_token,
+            )
+            scanner = SASTScanner(event_bus=ScanEventBus(scan_id=scan_uuid))
+            result = await scanner.scan(repo_dir)
+            artifacts = await finalize_scan_audit(
+                result,
+                repo_name=repo_name,
+                commit_sha=commit_sha,
+                branch=branch,
+                author=author,
+                commit_url=f"https://github.com/{repo_name}/commit/{commit_sha}" if len(commit_sha) == 40 else None,
+            )
+            payload = _build_scan_payload(
+                result, repo_name, artifacts, commit_sha=commit_sha, branch=branch, author=author, commits=commits
+            )
+            payload.update({
+                "authorship_verified": auth_verified,
+                "authorship_status": auth_status,
+                "authorship_actor": auth_actor,
+                "can_create_pr": can_create_pr,
+            })
+            return payload
+        finally:
+            shutil.rmtree(repo_dir, ignore_errors=True)
+            logger.info("Код удалён с сервера")
 
 
 @app.post("/api/scan/demo")

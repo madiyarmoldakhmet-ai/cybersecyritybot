@@ -15,7 +15,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import os
 import re
+import sys
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
@@ -475,6 +477,12 @@ async def get_runtime_status() -> Dict[str, Any]:
     installed = await list_ollama_models(force_refresh=False) if is_local else []
     gemini_models = await list_gemini_models(api_key) if (provider == LLMProvider.GEMINI and api_key) else []
     ollama_reachable = len(installed) > 0
+    is_hosted_cloud = bool(
+        os.environ.get("RENDER")
+        or os.environ.get("RENDER_EXTERNAL_URL")
+        or os.environ.get("SPACE_HOST")
+        or os.environ.get("RAILWAY_PUBLIC_DOMAIN")
+    )
     return {
         "provider": provider.value,
         "model": model,
@@ -488,6 +496,8 @@ async def get_runtime_status() -> Dict[str, Any]:
         "gemini_fallbacks": list(_last_gemini_fallbacks[:5]) if provider == LLMProvider.GEMINI else [],
         "recommended_local_model": "qwen2.5-coder:7b",
         "default_byok_models": DEFAULT_BYOK_MODELS,
+        "deployment_kind": "cloud" if is_hosted_cloud else ("mac" if sys.platform == "darwin" else "server"),
+        "host_platform": sys.platform,
     }
 
 

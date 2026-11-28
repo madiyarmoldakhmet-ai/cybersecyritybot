@@ -28,6 +28,7 @@ import {
 import { OrcaMiniAvatar, OrcaMood } from '@/components/OrcaRigSvg';
 import { PixelSnowfallLayer, PixelWinterHorizon } from '@/components/ChristmasDecor';
 import { cn } from '@/lib/utils';
+import { copyTextWithFallback } from '@/lib/backend';
 
 export type ChatVerifyCard = {
   repoName: string;
@@ -501,14 +502,13 @@ function InlineVerifyCard({
   const [copied, setCopied] = useState(false);
 
   const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(card.challengeCode);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
-    } catch {
-      setCopied(false);
-    }
+    const ok = await copyTextWithFallback(card.challengeCode);
+    setCopied(ok);
+    if (ok) setTimeout(() => setCopied(false), 1800);
   };
+
+  const uniqueFile =
+    card.verifyFilename || `verify-${card.challengeCode.split('-').pop()?.slice(0, 8) || 'cg'}.txt`;
 
   return (
     <div className="pixel-card mt-1.5 bg-[var(--color-canvas)] p-3.5 space-y-3 text-xs">
@@ -544,22 +544,22 @@ function InlineVerifyCard({
         </div>
       ) : (
         <>
-          {/* Step 1: 1-Click GitHub Commit Button (zero terminal!) */}
+          {/* Step 1: 1-Click GitHub Commit Button (zero terminal, unique file -> zero collision!) */}
           <a
             href={card.verifyUrl}
             target="_blank"
             rel="noopener noreferrer"
             className="pixel-btn-primary w-full min-h-10 px-3.5 py-2 font-mono text-xs font-semibold inline-flex items-center justify-center gap-2"
           >
-            <span>1. Открыть GitHub и нажать «Commit changes»</span>
+            <span>1. Открыть GitHub и создать {uniqueFile}</span>
             <ExternalLink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
           </a>
 
           <p className="text-[12px] text-[var(--color-muted-soft)] leading-relaxed">
-            Терминал не нужен: файл{' '}
-            <code className="text-[var(--color-ink)]">{card.verifyFilename || 'verify.txt'}</code> и код уже
-            заполнены. Просто нажми зелёную кнопку <strong className="text-[var(--color-ink)]">Commit changes</strong>{' '}
-            на GitHub (или вставь код в описание репо About) и вернись сюда — скан стартует сам.
+            Уникальный файл <code className="text-[var(--color-ink)]">{uniqueFile}</code> и код уже заполнены (не
+            конфликтует с существующим <code>verify.txt</code>). Нажми зелёную кнопку{' '}
+            <strong className="text-[var(--color-ink)]">Commit changes</strong> на GitHub (или вставь код в About) —
+            проверка сработает мгновенно по Git SHA без лимитов API.
           </p>
 
           {/* Step 2: Live Automatic Background Check Indicator */}

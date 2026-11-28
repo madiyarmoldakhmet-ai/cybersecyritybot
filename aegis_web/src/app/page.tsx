@@ -43,6 +43,14 @@ import {
   formatKzt,
 } from '@/components/GuardianInsights';
 import { cn } from '@/lib/utils';
+import {
+  apiFetch,
+  apiUrl,
+  loadVerifiedProof,
+  safeReadJson,
+  saveVerifiedProof,
+  wsUrl as buildWsUrl,
+} from '@/lib/backend';
 
 type Finding = {
   id: string;
@@ -160,11 +168,12 @@ function formatCweShort(cwe: string[]): string {
   return m ? m[0].toUpperCase() : cwe[0].slice(0, 14);
 }
 
-function buildAuditChatCard(data: {
+type ScanApiPayload = {
   repo_name?: string;
   commit_sha?: string;
   branch?: string;
   author?: string;
+  commits?: RepoCommit[];
   total_findings?: number;
   vulnerabilities?: Finding[];
   findings?: Finding[];
@@ -177,7 +186,10 @@ function buildAuditChatCard(data: {
   system_analysis?: SystemAnalysisSummary | null;
   scan_result?: { duration_seconds?: number; system_analysis?: SystemAnalysisSummary | null };
   duration_seconds?: number;
-}): ChatAuditCard {
+  authorship_status?: string;
+};
+
+function buildAuditChatCard(data: ScanApiPayload): ChatAuditCard {
   const list = data.vulnerabilities || data.findings || [];
   const counts = { CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0 };
   for (const f of list) {
@@ -237,9 +249,11 @@ export default function Home() {
   const [loadingFeed, setLoadingFeed] = useState(false);
   const [activeCommits, setActiveCommits] = useState<RepoCommit[]>([]);
 
-  // Live backend & Ollama posture
+  // Live backend & Ollama posture + 3-mode switch counter
   const [ollamaOnline, setOllamaOnline] = useState<boolean | null>(null);
   const [ollamaModel, setOllamaModel] = useState<string>('qwen2.5-coder:14b');
+  const [backendEpoch, setBackendEpoch] = useState(0);
+  const [dashboardHref, setDashboardHref] = useState('/dashboard');
 
   // Authorship verification state (always strictly enforced for external GitHub repositories)
   const [verifyTarget, setVerifyTarget] = useState('https://github.com/madiyarmoldakhmet-ai/cybersecyritybot');
@@ -275,9 +289,10 @@ export default function Home() {
   const refreshReportsFeed = useCallback(async () => {
     setLoadingFeed(true);
     try {
-      const res = await fetch('/api/v1/reports?limit=25', { cache: 'no-store' });
+      const res = await apiFetch('/api/v1/reports?limit=25', { cache: 'no-store' }, { retries: 1 });
       if (res.ok) {
-        setReportsFeed(await res.json());
+        const { data } = await safeReadJson<ReportsFeedData>(res);
+        if (data) setReportsFeed(data);
       }
     } catch {
       // Keep previous feed cleanly
@@ -287,8 +302,9 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
+    setDashboardHref(apiUrl('/dashboard'));
     refreshReportsFeed();
-  }, [refreshReportsFeed]);
+  }, [refreshReportsFeed, backendEpoch]);
 
   // Close drawer cleanly on Escape
   useEffect(() => {
@@ -358,17 +374,36 @@ export default function Home() {
       verifyInFlightRef.current = true;
       if (manual) setIsCheckingVerify(true);
       try {
-        const res = await fetch('/api/v1/verify/ownership', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            target: repoName,
-            method: 'challenge',
-            challenge_code: challengeCode,
-          }),
-        });
-        if (!res.ok) return;
-        const data = await res.json();
+        const res = await apiFetch(
+          '/api/v1/verify/ownership',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              target: repoName,
+              method: 'challenge',
+              challenge_code: challengeCode,
+            }),
+          },
+          { retries: 1 }
+        );
+        const { data, parseError } = await safeReadJson<{
+          verified?: boolean;
+          target?: string;
+          method?: string;
+          username?: string;
+          repo_owner?: string;
+          role?: string;
+          can_create_pr?: boolean;
+          message?: string;
+          proof_token?: string;
+        }>(res);
+        if (!res.ok || !data) {
+          if (manual) {
+            setOrcaChatReply(parseError || 'Сервер временно недоступен — повтори проверку через пару секунд.');
+          }
+          return;
+        }
         setPendingVerify((prev) =>
           prev && prev.repoName.toLowerCase() === repoName.toLowerCase()
             ? { ...prev, checks: prev.checks + 1 }
@@ -380,17 +415,21 @@ export default function Home() {
           setPendingVerify(null);
           setOwnershipBlockedRepo(null);
           setOrcaChatReply('');
-          setAuthorship((prev) => ({
-            ...prev,
-            verified: true,
+          const verifiedObj = {
             target: verifiedRepo,
-            targetType: 'github',
+            proofToken: data.proof_token,
             method: data.method || 'challenge',
             actor: data.username || data.repo_owner || 'verified-author',
             role: data.role || 'VerifiedAuthor',
             canCreatePr: Boolean(data.can_create_pr),
             message: data.message || `Авторство ${verifiedRepo} подтверждено.`,
-            proofToken: data.proof_token,
+          };
+          saveVerifiedProof(verifiedObj);
+          setAuthorship((prev) => ({
+            ...prev,
+            verified: true,
+            targetType: 'github',
+            ...verifiedObj,
           }));
           setMessages((prev) =>
             prev.map((m) =>
@@ -402,10 +441,15 @@ export default function Home() {
           // Auto-start scan immediately using the freshly minted proof token!
           startScanRef.current(verifiedRepo, { proofToken: data.proof_token });
         } else if (manual) {
-          setOrcaChatReply('Пока не вижу коммит в GitHub — убедись, что нажал зелёную кнопку «Commit changes»!');
+          setOrcaChatReply(
+            data.message ||
+              'Пока не вижу коммит в GitHub — убедись, что нажал зелёную кнопку «Commit changes»!'
+          );
         }
       } catch {
-        // Silent retry on next automatic tick
+        if (manual) {
+          setOrcaChatReply('Ошибка сети при проверке GitHub — проверь подключение и попробуй снова.');
+        }
       } finally {
         verifyInFlightRef.current = false;
         if (manual) setIsCheckingVerify(false);
@@ -455,9 +499,16 @@ export default function Home() {
     let active = true;
     const pollHealth = async () => {
       try {
-        const res = await fetch('/api/ai/config', { cache: 'no-store' });
+        const res = await apiFetch('/api/ai/config', { cache: 'no-store' }, { retries: 1 });
         if (!res.ok || !active) return;
-        const cfg = await res.json();
+        const { data: cfg } = await safeReadJson<{
+          is_local?: boolean;
+          ollama_reachable?: boolean;
+          has_api_key?: boolean;
+          model?: string;
+          provider?: string;
+        }>(res);
+        if (!cfg || !active) return;
         const online = cfg.is_local ? Boolean(cfg.ollama_reachable) : Boolean(cfg.has_api_key);
         setOllamaOnline(online);
         if (cfg.model) {
@@ -473,7 +524,7 @@ export default function Home() {
       active = false;
       clearInterval(id);
     };
-  }, []);
+  }, [backendEpoch]);
 
   useEffect(() => {
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -481,8 +532,8 @@ export default function Home() {
 
     const connectChatWs = () => {
       if (typeof window === 'undefined' || unmounted) return;
-      const wsUrl = `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}/ws/chat`;
-      const ws = new WebSocket(wsUrl);
+      const chatWsUrl = buildWsUrl('/ws/chat');
+      const ws = new WebSocket(chatWsUrl);
       chatWsRef.current = ws;
 
       ws.onmessage = (event) => {
@@ -594,7 +645,7 @@ export default function Home() {
       scanWsRef.current?.close();
       if (timerRef.current) clearInterval(timerRef.current);
     };
-  }, [activatePendingVerify]);
+  }, [activatePendingVerify, backendEpoch]);
 
   // Persist & restore audit session across F5 browser refreshes
   useEffect(() => {
@@ -786,13 +837,44 @@ export default function Home() {
   const deliverChatOverHttp = useCallback(
     async (userMsg: string, scanContext?: Record<string, unknown>) => {
       try {
-        const res = await fetch('/api/chat', {
+        const res = await apiFetch('/api/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ message: userMsg, scan_context: scanContext }),
         });
-        const data = await res.json();
+        const { data, parseError } = await safeReadJson<{
+          reply?: string;
+          action?: string;
+          direct_commit?: boolean;
+          github_url?: string;
+          verified_authorship?: {
+            target?: string;
+            method?: string;
+            actor?: string;
+            role?: string;
+            message?: string;
+            proof_token?: string;
+          };
+          verify_challenge?: {
+            repo_name: string;
+            challenge_code: string;
+            verify_url: string;
+            verify_filename?: string;
+          };
+        }>(res);
         setIsTyping(false);
+        if (!res.ok || !data) {
+          setMessages((prev) => [
+            ...prev.filter((m) => m.id !== 'streaming'),
+            {
+              id: `${Date.now() + 1}`,
+              role: 'assistant',
+              content: `⛔ ${parseError || 'Не удалось связаться с сервером — попробуй ещё раз.'}`,
+              timestamp: formatNowTime(),
+            },
+          ]);
+          return;
+        }
         if (data.verified_authorship?.proof_token) {
           const va = data.verified_authorship;
           setPendingVerify(null);
@@ -807,7 +889,7 @@ export default function Home() {
             actor: va.actor || 'verified-author',
             role: va.role || 'CommitVerified',
             message: va.message || `Авторство ${va.target} подтверждено.`,
-            proofToken: va.proof_token,
+            proofToken: va.proof_token || '',
           }));
         }
         if (data.verify_challenge?.challenge_code && data.verify_challenge?.verify_url) {
@@ -962,26 +1044,27 @@ export default function Home() {
     setEvents([{ event_type: 'ScanStarted', message: 'Инициализация on-premise движка Commit Guardian...' }]);
 
     try {
-      const res = await fetch('/api/scan/demo', { method: 'POST' });
-      const data = await res.json();
+      const res = await apiFetch('/api/scan/demo', { method: 'POST' });
+      const { data: rawData, parseError } = await safeReadJson<ScanApiPayload & { error?: string }>(res);
+      const data = rawData || { error: parseError || 'Неизвестная ошибка' };
       setMessages((prev) => {
         const filtered = prev.filter((m) => m.id !== 'scan-status');
-        if (res.ok) {
+        if (res.ok && rawData) {
           return [
             ...filtered,
             {
               id: `${Date.now()}`,
               role: 'assistant',
               content: 'Аудит завершён — официальный Compliance-отчёт и сводка по коммитам готовы:',
-              auditCard: buildAuditChatCard(data),
+              auditCard: buildAuditChatCard(rawData),
               timestamp: formatNowTime(),
             },
           ];
         }
         return [...filtered, { id: `${Date.now()}`, role: 'assistant', content: `Ошибка демо-скана: ${data.error}`, timestamp: formatNowTime() }];
       });
-      if (res.ok) {
-        applyCompletedPayload(data);
+      if (res.ok && rawData) {
+        applyCompletedPayload(rawData);
       } else {
         setIsScanning(false);
         if (timerRef.current) clearInterval(timerRef.current);
@@ -1014,25 +1097,26 @@ export default function Home() {
     formData.append('file', file);
 
     try {
-      const res = await fetch('/api/scan/upload', { method: 'POST', body: formData });
-      const data = await res.json();
+      const res = await apiFetch('/api/scan/upload', { method: 'POST', body: formData });
+      const { data: rawData, parseError } = await safeReadJson<ScanApiPayload & { error?: string }>(res);
+      const data = rawData || { error: parseError || 'Неизвестная ошибка' };
       setMessages((prev) => {
         const filtered = prev.filter((m) => m.id !== 'scan-status');
-        if (res.ok) {
+        if (res.ok && rawData) {
           return [
             ...filtered,
             {
               id: `${Date.now()}`,
               role: 'assistant',
               content: 'Аудит ZIP-архива завершён, исходный код удалён с сервера:',
-              auditCard: buildAuditChatCard(data),
+              auditCard: buildAuditChatCard(rawData),
               timestamp: formatNowTime(),
             },
           ];
         }
         return [...filtered, { id: `${Date.now()}`, role: 'assistant', content: `Ошибка при сканировании: ${data.error || 'Неизвестная ошибка'}`, timestamp: formatNowTime() }];
       });
-      if (res.ok) applyCompletedPayload(data);
+      if (res.ok && rawData) applyCompletedPayload(rawData);
       else {
         setIsScanning(false);
         if (timerRef.current) clearInterval(timerRef.current);
@@ -1051,10 +1135,11 @@ export default function Home() {
     clean: string,
     overrideAuth?: { proofToken?: string; githubToken?: string }
   ) => {
+    const cachedProof = loadVerifiedProof(clean)?.proofToken;
     const effectiveGithubToken = overrideAuth?.githubToken ?? authorship.githubToken;
-    const effectiveProofToken = overrideAuth?.proofToken ?? authorship.proofToken;
+    const effectiveProofToken = overrideAuth?.proofToken ?? authorship.proofToken ?? cachedProof;
     try {
-      const res = await fetch('/api/scan/repo', {
+      const res = await apiFetch('/api/scan/repo', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1064,27 +1149,37 @@ export default function Home() {
           require_ownership: requireOwnership,
         }),
       });
-      const data = await res.json();
+      const { data: rawData, parseError } = await safeReadJson<
+        ScanApiPayload & {
+          error?: string;
+          code?: string;
+          repo_name?: string;
+          challenge_code?: string;
+          verify_url?: string;
+          verify_filename?: string;
+        }
+      >(res);
+      const data = rawData || { error: parseError || 'Не удалось выполнить скан репозитория.' };
       const verifyCard: ChatVerifyCard | undefined =
         !res.ok && data.code === 'OWNERSHIP_REQUIRED' && data.challenge_code && data.verify_url
           ? {
               repoName: data.repo_name || clean,
               challengeCode: data.challenge_code,
               verifyUrl: data.verify_url,
-              verifyFilename: data.verify_filename || 'verify.txt',
+              verifyFilename: data.verify_filename || `verify-${String(data.challenge_code).split('-').pop()?.slice(0, 8) || 'cg'}.txt`,
             }
           : undefined;
 
       setMessages((prev) => {
         const filtered = prev.filter((m) => m.id !== 'scan-status');
-        if (res.ok) {
+        if (res.ok && rawData) {
           return [
             ...filtered,
             {
               id: `${Date.now()}`,
               role: 'assistant',
               content: 'Аудит репозитория и коммитов завершён, копия кода удалена с сервера:',
-              auditCard: buildAuditChatCard(data),
+              auditCard: buildAuditChatCard(rawData),
               timestamp: formatNowTime(),
             },
           ];
@@ -1102,8 +1197,8 @@ export default function Home() {
           },
         ];
       });
-      if (res.ok) {
-        applyCompletedPayload(data);
+      if (res.ok && rawData) {
+        applyCompletedPayload(rawData);
       } else {
         setIsScanning(false);
         if (timerRef.current) clearInterval(timerRef.current);
@@ -1129,8 +1224,9 @@ export default function Home() {
   const startScan = (repoUrl: string, overrideAuth?: { proofToken?: string; githubToken?: string }) => {
     const clean = repoUrl.trim();
     if (!clean) return;
+    const cachedProof = loadVerifiedProof(clean)?.proofToken;
     const effectiveGithubToken = overrideAuth?.githubToken ?? authorship.githubToken;
-    const effectiveProofToken = overrideAuth?.proofToken ?? authorship.proofToken;
+    const effectiveProofToken = overrideAuth?.proofToken ?? authorship.proofToken ?? cachedProof;
     setRepoScanUrl(clean);
     setVerifyTarget(clean);
     resetScanState(clean);
@@ -1148,8 +1244,8 @@ export default function Home() {
     }
 
     let finished = false;
-    const wsUrl = `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}/ws/scan`;
-    const ws = new WebSocket(wsUrl);
+    const scanWsUrl = buildWsUrl('/ws/scan');
+    const ws = new WebSocket(scanWsUrl);
     scanWsRef.current = ws;
 
     const fallbackToHttp = () => {
@@ -1284,19 +1380,46 @@ export default function Home() {
     }
 
     try {
-      const res = await fetch('/api/repo/autofix', {
+      const cachedProof = loadVerifiedProof(clean)?.proofToken;
+      const res = await apiFetch('/api/repo/autofix', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           github_url: clean,
-          proof_token: authorship.proofToken || undefined,
+          proof_token: authorship.proofToken || cachedProof || undefined,
           github_token: effectiveToken || undefined,
           commit_to_github: true,
           direct_commit: Boolean(opts?.directCommit),
           require_ownership: requireOwnership,
         }),
       });
-      const data = await res.json();
+      const { data: rawData, parseError } = await safeReadJson<
+        Partial<ChatCommitCard> & {
+          error?: string;
+          code?: string;
+          repo_name?: string;
+          challenge_code?: string;
+          verify_url?: string;
+          verify_filename?: string;
+          before_score?: number;
+          before_grade?: string;
+          after_score?: number;
+          after_grade?: string;
+          before_findings?: number;
+          after_findings?: number;
+          fixed_count?: number;
+          needs_token?: boolean;
+          direct_commit?: boolean;
+          branch_name?: string | null;
+          commit_sha?: string | null;
+          commit_url?: string | null;
+          pull_request_url?: string | null;
+          files_committed?: string[];
+          token_create_url?: string;
+          commit_message?: string;
+        }
+      >(res);
+      const data = rawData || { error: parseError || 'Не удалось выполнить авто-исправление.' };
 
       if (!res.ok) {
         const verifyCard: ChatVerifyCard | undefined =
@@ -1314,7 +1437,9 @@ export default function Home() {
           {
             id: `${Date.now()}`,
             role: 'assistant',
-            content: verifyCard ? data.error : `⛔ ${data.error || 'Не удалось выполнить авто-исправление.'}`,
+            content: verifyCard
+              ? data.error || `Подтверди авторство \`${verifyCard.repoName}\` в 1 клик:`
+              : `⛔ ${data.error || 'Не удалось выполнить авто-исправление.'}`,
             verifyCard,
             timestamp: formatNowTime(),
           },
@@ -1379,10 +1504,10 @@ export default function Home() {
         ];
       });
 
-      if (commitCard.fixes.length > 0) {
-        setHealReport(data);
-        setSecurityScore(data.after_score);
-        setGrade(data.after_grade);
+      if (commitCard.fixes.length > 0 && rawData) {
+        setHealReport(rawData as unknown as HealingReport);
+        if (typeof data.after_score === 'number') setSecurityScore(data.after_score);
+        if (typeof data.after_grade === 'string') setGrade(data.after_grade);
       }
     } catch (err) {
       setMessages((prev) => [
@@ -1432,19 +1557,20 @@ export default function Home() {
       { id: 'scan-status', role: 'assistant', content: 'Патчу копию кода через AST → ast.parse() → пересканирую песочницу...', timestamp: now },
     ]);
     try {
-      const res = await fetch('/api/scan/demo/heal', { method: 'POST' });
-      const data = await res.json();
+      const res = await apiFetch('/api/scan/demo/heal', { method: 'POST' });
+      const { data: rawData, parseError } = await safeReadJson<HealingReport & { error?: string }>(res);
+      const data = rawData || ({ error: parseError || 'Не удалось выполнить самоисцеление.' } as Partial<HealingReport> & { error?: string });
       setMessages((prev) => {
         const filtered = prev.filter((m) => m.id !== 'scan-status');
-        if (res.ok) {
+        if (res.ok && rawData) {
           return [
             ...filtered,
             {
               id: `${Date.now()}`,
               role: 'assistant',
               content:
-                `Готово! Самоисцеление подтверждено пересканированием: Score **${data.before_score} (${data.before_grade}) → ${data.after_score} (${data.after_grade})**, ` +
-                `находки **${data.before_findings} → ${data.after_findings}**, риск **${formatKzt(data.before_risk_kzt)} → ${formatKzt(data.after_risk_kzt)}**. ` +
+                `Готово! Самоисцеление подтверждено пересканированием: Score **${rawData.before_score} (${rawData.before_grade}) → ${rawData.after_score} (${rawData.after_grade})**, ` +
+                `находки **${rawData.before_findings} → ${rawData.after_findings}**, риск **${formatKzt(rawData.before_risk_kzt)} → ${formatKzt(rawData.after_risk_kzt)}**. ` +
                 `Все проверенные diffs открыла в панели справа.`,
               timestamp: formatNowTime(),
             },
@@ -1455,10 +1581,10 @@ export default function Home() {
           { id: `${Date.now()}`, role: 'assistant', content: `Ошибка самоисцеления: ${data.error || 'unknown'}`, timestamp: formatNowTime() },
         ];
       });
-      if (res.ok) {
-        setHealReport(data);
-        setSecurityScore(data.after_score);
-        setGrade(data.after_grade);
+      if (res.ok && rawData) {
+        setHealReport(rawData as HealingReport);
+        setSecurityScore(rawData.after_score);
+        setGrade(rawData.after_grade);
         openDrawerTab('findings');
       }
     } catch (err) {
@@ -1486,7 +1612,7 @@ export default function Home() {
       setVulnerabilities(active.length);
       if (existing.appealId) {
         try {
-          await fetch(`/api/v1/findings/appeal/${existing.appealId}`, { method: 'DELETE' });
+          await apiFetch(`/api/v1/findings/appeal/${existing.appealId}`, { method: 'DELETE' }, { retries: 1 });
           refreshReportsFeed();
         } catch {
           // Local state already reverted cleanly
@@ -1507,7 +1633,7 @@ export default function Home() {
     setVulnerabilities(active.length);
 
     try {
-      const res = await fetch('/api/v1/findings/appeal', {
+      const res = await apiFetch('/api/v1/findings/appeal', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1522,13 +1648,19 @@ export default function Home() {
         }),
       });
       if (res.ok) {
-        const data = await res.json();
-        if (typeof data.adjusted_score === 'number') setSecurityScore(data.adjusted_score);
-        if (data.adjusted_grade) setGrade(data.adjusted_grade);
-        if (data.appeal?.id) {
+        const { data } = await safeReadJson<{
+          adjusted_score?: number;
+          adjusted_grade?: string;
+          appeal?: { id?: number; reason?: string };
+        }>(res);
+        if (data && typeof data.adjusted_score === 'number') setSecurityScore(data.adjusted_score);
+        if (data?.adjusted_grade) setGrade(data.adjusted_grade);
+        const appealId = data?.appeal?.id;
+        const appealReason = data?.appeal?.reason || 'False Positive';
+        if (appealId) {
           setAppealedMap((prev) => ({
             ...prev,
-            [key]: { appealId: data.appeal.id, reason: data.appeal.reason || 'False Positive' },
+            [key]: { appealId, reason: appealReason },
           }));
         }
         refreshReportsFeed();
@@ -1546,12 +1678,15 @@ export default function Home() {
     fixDialogRef.current?.showModal();
 
     try {
-      const res = await fetch('/api/v1/remediate', {
+      const res = await apiFetch('/api/v1/remediate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ finding, code_context: finding.code_snippet || '' }),
       });
-      if (res.ok) setRemediation(await res.json());
+      if (res.ok) {
+        const { data } = await safeReadJson<RemediationResult>(res);
+        if (data) setRemediation(data);
+      }
     } catch {
       // Handled smoothly in modal UI
     } finally {
@@ -1564,7 +1699,7 @@ export default function Home() {
     setCreatingPr(true);
     setPrStatus('');
     try {
-      const res = await fetch('/api/v1/pr', {
+      const res = await apiFetch('/api/v1/pr', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1575,11 +1710,11 @@ export default function Home() {
           remediation,
         }),
       });
-      const data = await res.json();
-      if (res.ok && data.pull_request_url) {
+      const { data, parseError } = await safeReadJson<{ pull_request_url?: string; detail?: string; message?: string }>(res);
+      if (res.ok && data?.pull_request_url) {
         setPrStatus(`PR создан: ${data.pull_request_url}`);
       } else {
-        setPrStatus(data.detail || data.message || 'Не удалось создать PR.');
+        setPrStatus(data?.detail || data?.message || parseError || 'Не удалось создать PR.');
       }
     } catch (err) {
       setPrStatus(`Ошибка: ${err}`);
@@ -1692,12 +1827,15 @@ export default function Home() {
               setOllamaOnline(cfg.is_local ? cfg.ollama_reachable : true);
               setOllamaModel(cfg.is_local ? cfg.model : `${cfg.provider}:${cfg.model}`);
             }}
+            onBackendChange={() => {
+              setBackendEpoch((e) => e + 1);
+            }}
           />
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
           <a
-            href="/dashboard"
+            href={dashboardHref}
             className="pixel-btn hidden sm:inline-flex items-center gap-1 min-h-8 px-2.5 bg-[var(--color-panel)] text-[var(--color-muted-soft)] hover:text-[var(--color-ink)] font-mono text-[11.5px]"
           >
             <span>/dashboard</span>

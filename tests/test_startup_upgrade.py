@@ -1308,3 +1308,55 @@ async def test_traffic_guard_rate_limiting_security_headers_and_live_telemetry(m
             assert other.status_code == 200
     finally:
         rate_limiter.clear()
+
+
+@pytest.mark.asyncio
+async def test_verifier_unique_filename_and_zero_quota_git_ls_remote_fallback():
+    import aegis.core.verifier as verifier_mod
+    from aegis.core.verifier import OwnershipVerifier
+
+    ch = OwnershipVerifier.issue_challenge("https://github.com/madiyar/svinobook", "github")
+    code = ch["challenge_code"]
+    suffix = code.rsplit("-", 1)[-1][:8]
+    assert ch["verify_filename"] == f"verify-{suffix}.txt"
+    assert f"filename=verify-{suffix}.txt" in (ch["verify_url"] or "")
+
+    # Even when GitHub REST API returns 403 rate-limit exceeded on every endpoint,
+    # zero-quota `git ls-remote` exact SHA + raw.githubusercontent.com MUST verify immediately!
+    verifier_mod._GITHUB_ETAG_CACHE.clear()
+    verifier_mod._CHECKED_SHAS.clear()
+
+    class MockResp:
+        def __init__(self, status_code: int, text: str = ""):
+            self.status_code = status_code
+            self.text = text
+            self.headers = {}
+
+        def json(self):
+            return {"message": "API rate limit exceeded"}
+
+    class RateLimitedClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def get(self, url, headers=None):
+            if "api.github.com" in url:
+                return MockResp(403)
+            if url == f"https://raw.githubusercontent.com/madiyar/svinobook/deadbeef1234567/verify-{suffix}.txt":
+                return MockResp(200, text=f"{code}\n")
+            return MockResp(404)
+
+    with (
+        patch("aegis.core.verifier.httpx.AsyncClient", return_value=RateLimitedClient()),
+        patch(
+            "aegis.core.verifier._git_ls_remote_branches",
+            AsyncMock(return_value=("main", [("main", "deadbeef1234567")], False)),
+        ),
+    ):
+        ok, msg = await OwnershipVerifier.verify_commit_challenge("madiyar/svinobook", code)
+    assert ok is True
+    assert f"verify-{suffix}.txt" in msg
+    assert "deadbee" in msg

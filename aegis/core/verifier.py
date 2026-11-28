@@ -21,19 +21,110 @@ from collections import OrderedDict
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import quote, urlparse
 
+import html as html_lib
 import httpx
+from pathlib import Path
 from github import Auth, Github, GithubException
 
 logger = logging.getLogger("aegis.verifier")
 
-_PROOF_SECRET = os.environ.get("AEGIS_PROOF_SECRET", "").encode("utf-8") or secrets.token_bytes(32)
-_CHALLENGE_TTL_SECONDS = 1800
+
+def _load_or_create_proof_secret() -> bytes:
+    env_secret = os.environ.get("AEGIS_PROOF_SECRET", "").strip()
+    if env_secret:
+        return env_secret.encode("utf-8")
+    # Persist a stable signing secret on disk so proof_tokens survive server restarts
+    secret_path = Path(os.environ.get("METRICS_DB_PATH", "./data/commit_guardian.db")).parent / ".proof_secret"
+    try:
+        secret_path.parent.mkdir(parents=True, exist_ok=True)
+        if secret_path.is_file():
+            stored = secret_path.read_text(encoding="utf-8").strip()
+            if len(stored) >= 32:
+                return stored.encode("utf-8")
+        generated = secrets.token_hex(32)
+        secret_path.write_text(generated, encoding="utf-8")
+        try:
+            os.chmod(secret_path, 0o600)
+        except OSError:
+            pass
+        return generated.encode("utf-8")
+    except Exception:
+        return secrets.token_bytes(32)
+
+
+_PROOF_SECRET = _load_or_create_proof_secret()
+_CHALLENGE_TTL_SECONDS = 3600
 _MAX_CHALLENGES = 10_000
 _CHALLENGES: "OrderedDict[str, Tuple[str, float]]" = OrderedDict()
 _GITHUB_ETAG_CACHE: Dict[str, Tuple[str, Any]] = {}
 _REPO_META_CACHE: "OrderedDict[str, Tuple[str, bool, float]]" = OrderedDict()
 _REPO_META_TTL_SECONDS = 600.0
 _MAX_REPO_META = 2048
+_CHECKED_SHAS: "OrderedDict[Tuple[str, str, str], float]" = OrderedDict()
+_MAX_CHECKED_SHAS = 4096
+
+
+async def _git_ls_remote_branches(
+    repo_full_name: str,
+    token: str = "",
+) -> Tuple[Optional[str], list[Tuple[str, str]], bool]:
+    """
+    Zero-API-quota, zero-CDN-cache real-time branch & exact commit SHA lookup via native `git ls-remote`.
+    Returns `(default_branch, [(branch_name, sha), ...], auth_or_not_found)`.
+    """
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return None, [], False
+
+    clean_tok = (token or "").strip()
+    remote_url = (
+        f"https://x-access-token:{clean_tok}@github.com/{repo_full_name}.git"
+        if clean_tok
+        else f"https://github.com/{repo_full_name}.git"
+    )
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_ASKPASS"] = "echo"
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            git_bin,
+            "ls-remote",
+            "--symref",
+            remote_url,
+            "HEAD",
+            "refs/heads/*",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=6.0)
+        if proc.returncode != 0:
+            err_txt = stderr.decode("utf-8", errors="ignore").lower()
+            is_missing_or_priv = any(
+                s in err_txt
+                for s in ("repository not found", "authentication failed", "could not read username", "terminal prompts disabled")
+            )
+            return None, [], is_missing_or_priv
+
+        default_branch: Optional[str] = None
+        branches: list[Tuple[str, str]] = []
+        for raw_line in stdout.decode("utf-8", errors="ignore").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith("ref: refs/heads/") and line.endswith("\tHEAD"):
+                default_branch = line[len("ref: refs/heads/") :].split("\t", 1)[0].strip()
+                continue
+            parts = line.split("\t")
+            if len(parts) == 2 and parts[1].startswith("refs/heads/"):
+                sha = parts[0].strip()
+                b_name = parts[1][len("refs/heads/") :].strip()
+                if len(sha) >= 7 and b_name:
+                    branches.append((b_name, sha))
+        return default_branch, branches, False
+    except Exception as exc:
+        logger.debug(f"git ls-remote skipped for {repo_full_name}: {exc}")
+        return None, [], False
 
 
 class OwnershipVerifier:
@@ -114,7 +205,7 @@ class OwnershipVerifier:
         target: str,
         target_type: str = "auto",
         branch: str = "main",
-        filename: str = "verify.txt",
+        filename: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Create and cache a time-bound authorship challenge for a GitHub repo or domain."""
         now = time.time()
@@ -151,13 +242,18 @@ class OwnershipVerifier:
             if len(_CHALLENGES) > _MAX_CHALLENGES:
                 _CHALLENGES.popitem(last=False)
 
+        # Always default to a unique filename `verify-<suffix>.txt` so GitHub's 1-click
+        # New File UI NEVER fails with "A file with the same name already exists".
+        suffix = code.rsplit("-", 1)[-1][:8] if "-" in code else code[:8]
+        effective_filename = (filename or f"verify-{suffix}.txt").strip()
+
         verify_url: Optional[str] = None
         if resolved_type == "github":
             repo_for_url = display_repo or normalized
-            verify_url = cls.build_github_verify_url(repo_for_url, code, branch=branch, filename=filename)
+            verify_url = cls.build_github_verify_url(repo_for_url, code, branch=branch, filename=effective_filename)
             instructions = [
-                f"1 клик в браузере (без терминала): откройте ссылку и нажмите «Commit changes» — `{filename}` заполнен автоматически",
-                f"Или вставьте код `{code}` в описание репозитория (GitHub → About → Description)",
+                f"1 клик в браузере (без терминала): откройте ссылку и нажмите «Commit changes» — уникальный файл `{effective_filename}` заполнен автоматически",
+                f"Или вставьте код `{code}` в описание репозитория (GitHub → About → Description) либо в `verify.txt`",
             ]
         else:
             instructions = [
@@ -170,7 +266,7 @@ class OwnershipVerifier:
             "challenge_code": code,
             "verify_url": verify_url,
             "default_branch": branch if resolved_type == "github" else None,
-            "verify_filename": filename if resolved_type == "github" else None,
+            "verify_filename": effective_filename if resolved_type == "github" else None,
             "expires_in_seconds": _CHALLENGE_TTL_SECONDS,
             "instructions": instructions,
         }
@@ -182,57 +278,56 @@ class OwnershipVerifier:
         target_type: str = "auto",
         token: str = "",
     ) -> Dict[str, Any]:
-        """Async variant of issue_challenge that detects the repo's real default branch and avoids filename collision."""
+        """Async variant of issue_challenge that detects the real default branch with 0 GitHub API quota."""
         base = cls.issue_challenge(target, target_type=target_type)
         if base.get("target_type") != "github":
             return base
 
         repo_name = cls.parse_github_repo(target) or base["target"]
         code = base["challenge_code"]
+        suffix = code.rsplit("-", 1)[-1][:8] if "-" in code else code[:8]
+        filename = f"verify-{suffix}.txt"
         branch = "main"
-        filename = "verify.txt"
 
         cache_key = repo_name.lower()
         now_m = time.monotonic()
         cached_meta = _REPO_META_CACHE.get(cache_key)
         if cached_meta and (now_m - cached_meta[2]) < _REPO_META_TTL_SECONDS:
             _REPO_META_CACHE.move_to_end(cache_key)
-            branch, verify_exists = cached_meta[0], cached_meta[1]
-            if verify_exists:
-                suffix = code.rsplit("-", 1)[-1][:8]
-                filename = f"verify-{suffix}.txt"
-            return cls.issue_challenge(target, target_type="github", branch=branch, filename=filename)
+            return cls.issue_challenge(target, target_type="github", branch=cached_meta[0], filename=filename)
 
-        headers = {
-            "User-Agent": "CommitGuardian-Verifier/2.1",
-            "Accept": "application/vnd.github.v3+json",
-        }
         gh_token = (token or os.environ.get("GITHUB_TOKEN", "")).strip()
-        if gh_token and not gh_token.startswith("your_"):
-            headers["Authorization"] = f"Bearer {gh_token}"
+        if gh_token.startswith("your_"):
+            gh_token = ""
 
-        verify_exists = False
-        try:
-            async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as client:
-                repo_resp = await client.get(f"https://api.github.com/repos/{repo_name}", headers=headers)
-                if repo_resp.status_code == 200:
-                    meta = repo_resp.json()
-                    branch = (meta.get("default_branch") or "main").strip() or "main"
-                    # Avoid GitHub "A file with the same name already exists" if verify.txt already exists
-                    exists_resp = await client.get(
-                        f"https://api.github.com/repos/{repo_name}/contents/verify.txt",
-                        headers=headers,
-                    )
-                    if exists_resp.status_code == 200:
-                        verify_exists = True
-                        suffix = code.rsplit("-", 1)[-1][:8]
-                        filename = f"verify-{suffix}.txt"
-        except Exception as exc:
-            logger.debug(f"GitHub metadata lookup skipped for {repo_name}: {exc}")
+        # 1. Zero-quota real-time default branch lookup via `git ls-remote --symref`
+        detected_branch, _, _ = await _git_ls_remote_branches(repo_name, token=gh_token)
+        meta_confirmed = False
+        if detected_branch:
+            branch = detected_branch
+            meta_confirmed = True
+        else:
+            # 2. Fallback to GitHub REST API only if git ls-remote was unavailable
+            headers = {
+                "User-Agent": "CommitGuardian-Verifier/2.2",
+                "Accept": "application/vnd.github.v3+json",
+            }
+            if gh_token:
+                headers["Authorization"] = f"Bearer {gh_token}"
+            try:
+                async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as client:
+                    repo_resp = await client.get(f"https://api.github.com/repos/{repo_name}", headers=headers)
+                    if repo_resp.status_code == 200:
+                        meta = repo_resp.json()
+                        branch = (meta.get("default_branch") or "main").strip() or "main"
+                        meta_confirmed = True
+            except Exception as exc:
+                logger.debug(f"GitHub metadata lookup skipped for {repo_name}: {exc}")
 
-        _REPO_META_CACHE[cache_key] = (branch, verify_exists, now_m)
-        if len(_REPO_META_CACHE) > _MAX_REPO_META:
-            _REPO_META_CACHE.popitem(last=False)
+        if meta_confirmed:
+            _REPO_META_CACHE[cache_key] = (branch, True, now_m)
+            if len(_REPO_META_CACHE) > _MAX_REPO_META:
+                _REPO_META_CACHE.popitem(last=False)
 
         return cls.issue_challenge(target, target_type="github", branch=branch, filename=filename)
 
@@ -437,31 +532,101 @@ class OwnershipVerifier:
                         except Exception as content_err:
                             logger.debug(f"Could not fetch contents {content_url}: {content_err}")
 
-                # 5. raw.githubusercontent.com fallback by branch name (when GitHub API hits 403 rate limit)
-                if not branch_refs:
-                    fallback_branches = list(dict.fromkeys([default_branch, "main", "master"]))
-                    cache_bust = int(time.time())
-                    for branch in fallback_branches:
-                        for rel_path in (f"verify-{suffix}.txt", "verify.txt"):
-                            raw_url = f"https://raw.githubusercontent.com/{repo_full_name}/{branch}/{rel_path}?t={cache_bust}"
+                # 5. Zero-API-quota real-time `git ls-remote` + exact-SHA raw + Atom commit feed + HTML About check.
+                # Works INSTANTLY (<1s) even when Render's shared egress IP hits GitHub's 60 req/hr REST API limit,
+                # and NEVER suffers from Fastly 5-minute 404 caching because every new commit has a brand-new 40-char SHA!
+                ls_default, ls_branches, ls_missing = await _git_ls_remote_branches(
+                    repo_full_name, token=gh_token if not gh_token.startswith("your_") else ""
+                )
+                if ls_default:
+                    default_branch = ls_default
+
+                if ls_branches:
+                    def _ls_priority(item: Tuple[str, str]) -> Tuple[int, int, str]:
+                        b_name = item[0]
+                        m = re.search(r"-patch-(\d+)$", b_name, re.IGNORECASE)
+                        if m:
+                            return (0, -int(m.group(1)), b_name)
+                        if b_name == default_branch:
+                            return (1, 0, b_name)
+                        return (2, 0, b_name)
+
+                    already_api_refs = {ref for _, ref in branch_refs}
+                    for b_name, sha in sorted(ls_branches, key=_ls_priority)[:12]:
+                        if sha in already_api_refs:
+                            continue
+                        sha_key = (repo_full_name.lower(), clean_code, sha)
+                        if sha_key in _CHECKED_SHAS:
+                            continue
+                        for rel_path in (f"verify-{suffix}.txt", "verify.txt", ".well-known/aegis-verify.txt"):
+                            raw_url = f"https://raw.githubusercontent.com/{repo_full_name}/{sha}/{rel_path}"
                             try:
                                 raw_resp = await client.get(raw_url)
                                 if raw_resp.status_code == 200 and clean_code in raw_resp.text:
                                     return (
                                         True,
-                                        f"Код подтверждения найден в `{rel_path}` (ветка `{branch}`). Авторство {repo_full_name} подтверждено.",
+                                        f"Код подтверждения найден в `{rel_path}` (ветка `{b_name}`, коммит `{sha[:7]}`). Авторство {repo_full_name} подтверждено.",
                                     )
                             except Exception as raw_ex:
                                 logger.debug(f"Could not fetch {raw_url}: {raw_ex}")
+                        _CHECKED_SHAS[sha_key] = time.monotonic()
+                        if len(_CHECKED_SHAS) > _MAX_CHECKED_SHAS:
+                            _CHECKED_SHAS.popitem(last=False)
 
-                if commits_status == 403 and repo_status == 403:
+                # 6. Zero-API-quota public Atom commit feed + GitHub HTML About/Description (beats REST API 403!)
+                zero_quota_ok = bool(ls_branches)
+                if commits_status != 200 or not branch_refs:
+                    for atom_branch in list(dict.fromkeys([default_branch, "main", "master"]))[:2]:
+                        atom_url = f"https://github.com/{repo_full_name}/commits/{atom_branch}.atom"
+                        try:
+                            atom_resp = await client.get(
+                                atom_url, headers={"User-Agent": "CommitGuardian-Verifier/2.2"}
+                            )
+                            if atom_resp.status_code == 200:
+                                zero_quota_ok = True
+                                if clean_code in atom_resp.text:
+                                    return (
+                                        True,
+                                        f"Код подтверждения найден в ленте коммитов ветки `{atom_branch}`. Авторство {repo_full_name} подтверждено.",
+                                    )
+                                break
+                        except Exception as atom_ex:
+                            logger.debug(f"Atom feed check skipped for {atom_url}: {atom_ex}")
+
+                    try:
+                        page_resp = await client.get(
+                            f"https://github.com/{repo_full_name}",
+                            headers={"User-Agent": "CommitGuardian-Verifier/2.2"},
+                        )
+                        if page_resp.status_code == 200:
+                            zero_quota_ok = True
+                            page_text = html_lib.unescape(page_resp.text)
+                            desc_m = re.search(
+                                r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']*)["\']',
+                                page_text,
+                                re.IGNORECASE,
+                            )
+                            if desc_m and clean_code in desc_m.group(1):
+                                return (
+                                    True,
+                                    f"Код подтверждения найден в описании репозитория (About). Авторство {repo_full_name} подтверждено.",
+                                )
+                    except Exception as page_ex:
+                        logger.debug(f"Repo HTML description check skipped: {page_ex}")
+
+                if ls_missing and commits_status in (403, 404):
+                    return (
+                        False,
+                        f"Репозиторий '{repo_full_name}' не найден или он приватный (для приватных репо перейдите на вкладку GitHub Token).",
+                    )
+                if not zero_quota_ok and commits_status == 403 and repo_status == 403:
                     return False, "Превышен лимит запросов GitHub API. Вставьте GitHub Token для мгновенной проверки."
-                if commits_status not in (200, 403) and repo_status not in (200, 403):
+                if not zero_quota_ok and commits_status not in (200, 403) and repo_status not in (200, 403):
                     return False, f"GitHub API вернул статус {commits_status} при проверке репозитория."
 
                 return (
                     False,
-                    f"Ожидаю подтверждение `{clean_code}` в `{repo_full_name}` — нажмите «Commit changes» на GitHub или добавьте код в описание репо.",
+                    f"Ожидаю подтверждение `{clean_code}` в `{repo_full_name}` — нажмите «Commit changes» на GitHub (файл `verify-{suffix}.txt`) или добавьте код в описание репо.",
                 )
         except Exception as e:
             logger.warning(f"Error checking commit challenge for {repo_full_name}: {e}")

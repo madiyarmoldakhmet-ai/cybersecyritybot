@@ -165,9 +165,14 @@ async def get_system_metrics():
 
 @api_router.get("/health", response_model=HealthResponse, tags=["General"])
 async def health_check():
-    """Verify system health, LLM connectivity, and configuration."""
-    _, ai_online, _ = await probe_ai_status(timeout_seconds=1.5)
-    ollama_online = ai_online if settings.air_gapped else False
+    """Instant non-blocking health probe so Render/Docker load balancers never hit 502 timeouts."""
+    ollama_online = False
+    if settings.air_gapped:
+        try:
+            _, ai_online, _ = await probe_ai_status(timeout_seconds=0.8)
+            ollama_online = bool(ai_online)
+        except Exception:
+            ollama_online = False
 
     return HealthResponse(
         status="healthy",
