@@ -376,11 +376,11 @@ export function AiModelSwitcher({ onStatusChange, onBackendChange }: AiModelSwit
         onClick={openModal}
         aria-haspopup="dialog"
         aria-label="Выбрать режим запуска: Локально на Mac, Свой сервер или Облако"
-        className="pixel-btn inline-flex items-center gap-1.5 font-mono text-[11px] min-h-8 px-2.5 py-1 bg-[var(--color-panel)] text-[var(--color-muted-soft)] hover:text-[var(--color-ink)] cursor-pointer max-w-[230px] sm:max-w-none"
+        className="pixel-btn inline-flex items-center gap-1.5 font-mono text-[11px] min-h-8 px-2.5 py-1 bg-[var(--color-panel)] text-[var(--color-muted-soft)] hover:text-[var(--color-ink)] cursor-pointer min-w-0 max-w-full overflow-hidden"
       >
         <span className={`w-2 h-2 shrink-0 ${badgeMeta.dot}`} aria-hidden="true" />
-        <span className="sm:hidden truncate">{badgeMeta.shortLabel}</span>
-        <span className="hidden sm:inline truncate">{badgeMeta.fullLabel}</span>
+        <span className="xl:hidden truncate">{badgeMeta.shortLabel}</span>
+        <span className="hidden xl:inline truncate">{badgeMeta.fullLabel}</span>
       </button>
 
       <dialog
