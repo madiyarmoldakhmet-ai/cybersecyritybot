@@ -633,7 +633,7 @@ function InlineCommitCard({
   const [clipNotice, setClipNotice] = useState('');
   const waitingForTokenRef = useRef(false);
 
-  const tryReadTokenFromClipboard = async () => {
+  const tryReadTokenFromClipboard = async (autoCommit = false) => {
     if (typeof navigator === 'undefined' || !navigator.clipboard?.readText) return false;
     try {
       const clip = (await navigator.clipboard.readText()).trim();
@@ -644,24 +644,39 @@ function InlineCommitCard({
         } catch {
           // ignore
         }
-        setClipNotice('Токен подхвачен из буфера обмена — жми «Закоммитить»!');
+        if (autoCommit && onCommitWithToken && !isHealing) {
+          setClipNotice('Токен подхвачен с GitHub — сразу коммичу патчи!');
+          onCommitWithToken(card.repoName, {
+            githubToken: clip,
+            directCommit,
+            messageId,
+          });
+        } else {
+          setClipNotice('Токен подхвачен из буфера обмена — жми «Закоммитить»!');
+        }
         return true;
       }
     } catch {
-      // browser requires click gesture or denied clipboard read
+      // browser (e.g. Safari) requires click gesture for clipboard.readText()
     }
     return false;
   };
 
   useEffect(() => {
-    const onFocus = () => {
+    const handleReturn = () => {
+      if (document.visibilityState === 'hidden') return;
       if (!waitingForTokenRef.current) return;
       waitingForTokenRef.current = false;
-      void tryReadTokenFromClipboard();
+      void tryReadTokenFromClipboard(true);
     };
-    window.addEventListener('focus', onFocus);
-    return () => window.removeEventListener('focus', onFocus);
-  }, []);
+    window.addEventListener('focus', handleReturn);
+    document.addEventListener('visibilitychange', handleReturn);
+    return () => {
+      window.removeEventListener('focus', handleReturn);
+      document.removeEventListener('visibilitychange', handleReturn);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [card.repoName, directCommit, isHealing, messageId]);
 
   const trimmedToken = token.trim();
   const tokenLooksInvalid =
@@ -773,6 +788,12 @@ function InlineCommitCard({
             <span className="font-mono text-[11.5px] text-[var(--color-ink)] font-semibold">
               Запушить эти патчи коммитом в GitHub
             </span>
+            <span className="font-mono text-[10.5px] text-[#5ee8a7]">
+              авто-подхват токена из буфера
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <a
               href={
                 card.tokenCreateUrl ||
@@ -782,12 +803,28 @@ function InlineCommitCard({
               rel="noopener noreferrer"
               onClick={() => {
                 waitingForTokenRef.current = true;
+                setClipNotice('На GitHub нажми «Generate token» → скопируй ghp_... → вернись сюда (вставится и закоммитится само!).');
               }}
-              className="font-mono text-[11px] text-[#56d4b2] hover:underline inline-flex items-center gap-1"
+              className="pixel-btn-primary min-h-9 px-3 py-1.5 font-mono text-[11.5px] font-semibold inline-flex items-center justify-center gap-1.5 text-center"
             >
-              <span>Создать Token (1 клик)</span>
-              <ExternalLink className="w-3 h-3" aria-hidden="true" />
+              <span>1. Создать Token на GitHub (repo ✓)</span>
+              <ExternalLink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
             </a>
+
+            <button
+              type="button"
+              disabled={isHealing}
+              onClick={async () => {
+                const ok = await tryReadTokenFromClipboard(true);
+                if (!ok) {
+                  setClipNotice('Сначала скопируй токен вида ghp_... на GitHub, затем жми эту кнопку (или вставь ниже).');
+                }
+              }}
+              className="pixel-btn-emerald min-h-9 px-3 py-1.5 disabled:opacity-45 font-mono text-[11.5px] font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <GitCommitHorizontal className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>{isHealing ? 'Коммичу…' : '2. Вставить токен и закоммитить'}</span>
+            </button>
           </div>
 
           <div className="flex gap-1.5">
@@ -798,21 +835,9 @@ function InlineCommitCard({
                 setToken(e.target.value);
                 setClipNotice('');
               }}
-              placeholder="Вставь GitHub Token (ghp_... с правом repo) — не сохраняется на сервере"
+              placeholder="Или вставь ghp_... сюда (сохранится на сессию, на сервер не пишется)"
               className="pixel-input flex-1 min-w-0 min-h-8 px-2.5 py-1.5 bg-[var(--color-canvas)] focus:border-[#47d18c] text-xs font-mono text-[var(--color-ink)] placeholder:text-[var(--color-faint)] focus:outline-none"
             />
-            <button
-              type="button"
-              onClick={async () => {
-                const ok = await tryReadTokenFromClipboard();
-                if (!ok) {
-                  setClipNotice('Скопируй токен вида ghp_... на GitHub и нажми «Вставить» или Ctrl+V.');
-                }
-              }}
-              className="pixel-btn min-h-8 px-2.5 bg-[var(--color-panel)] font-mono text-[11px] text-[var(--color-ink)] cursor-pointer shrink-0"
-            >
-              Вставить
-            </button>
           </div>
           {tokenLooksInvalid && (
             <p className="font-mono text-[11px] text-[#ff8573]">
