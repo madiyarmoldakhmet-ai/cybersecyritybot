@@ -363,12 +363,16 @@ async def clone_repo_resilient(
         if repo_size_kb is not None:
             size_mb = repo_size_kb / 1024.0
             logger.info(f"Large repository detected ({repo_name}: {size_mb:.1f} MB) — using code-only sparse clone.")
+            if on_status:
+                await on_status(
+                    f"Репозиторий крупный ({size_mb:.1f} МБ) — включаю быстрый sparse-клон только исходного кода..."
+                )
         else:
             logger.info(f"Using fast code-only sparse clone for {repo_name} on cloud host.")
-        if on_status:
-            await on_status(
-                f"Репозиторий крупный ({size_mb:.1f} МБ) — включаю быстрый sparse-клон только исходного кода..."
-            )
+            if on_status:
+                await on_status(
+                    f"Включаю быстрый sparse-клон исходного кода {repo_name}..."
+                )
 
     # Tier 2: Smart sparse code-only clone (250 files, then retry 100 critical files on slow links)
     for max_files in (DEFAULT_SPARSE_MAX_FILES, RETRY_SPARSE_MAX_FILES):

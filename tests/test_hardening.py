@@ -168,3 +168,33 @@ def test_semgrep_oom_guard_and_bandit_skip_non_python(monkeypatch, tmp_path):
     bandit_findings, bandit_err = asyncio.run(scanner.run_bandit(tmp_path))
     assert bandit_findings == []
     assert bandit_err is None
+
+
+def test_render_sparse_clone_handles_unknown_repo_size_with_status_callback(monkeypatch, tmp_path):
+    import asyncio
+    from aegis.core import git_clone
+
+    monkeypatch.setenv("RENDER", "true")
+
+    async def fake_size(_repo_name: str, token: str = ""):
+        return None
+
+    async def fake_sparse(repo_name, safe_url, dest_dir, clean_token, max_files, on_status=None):
+        if on_status:
+            await on_status("sparse ok")
+        return git_clone.CloneOutcome(success=True, mode="sparse", files_checked_out=42)
+
+    monkeypatch.setattr(git_clone, "fetch_github_repo_size_kb", fake_size)
+    monkeypatch.setattr(git_clone, "_try_sparse_code_clone", fake_sparse)
+
+    statuses = []
+
+    async def capture(msg: str):
+        statuses.append(msg)
+
+    outcome = asyncio.run(
+        git_clone.clone_repo_resilient("madiyarmoldakhmet-ai/svinobook", tmp_path / "repo", on_status=capture)
+    )
+    assert outcome.success is True
+    assert outcome.mode == "sparse"
+    assert any("sparse-клон" in s for s in statuses)

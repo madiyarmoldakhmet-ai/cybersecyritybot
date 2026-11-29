@@ -725,7 +725,7 @@ async def websocket_scan(websocket: WebSocket):
     except WebSocketDisconnect:
         logger.info(f"WebSocket disconnected for scan {scan_uuid}")
     except Exception as e:
-        logger.error(f"Error in websocket handler: {e}")
+        logger.exception(f"Error in websocket handler: {e}")
         try:
             await websocket.send_json({"event_type": "SystemError", "message": "Scan failed due to an internal error."})
         except Exception as send_err:
