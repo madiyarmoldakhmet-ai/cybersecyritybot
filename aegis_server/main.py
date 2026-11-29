@@ -151,6 +151,15 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+@app.middleware("http")
+async def private_network_access_header(request: Request, call_next):
+    """Allow browsers on https://commit-guardian.onrender.com to connect to local Mac (127.0.0.1) via Chrome PNA."""
+    response = await call_next(request)
+    if request.headers.get("access-control-request-private-network", "").lower() == "true":
+        response.headers["Access-Control-Allow-Private-Network"] = "true"
+    return response
+
 # Concurrency cap & single-flight demo scan cache to prevent OOM under 100K+ traffic bursts
 _DEMO_SCAN_CACHE: Optional[tuple[float, Dict[str, Any]]] = None
 _DEMO_SCAN_TTL_SECONDS = 300.0
