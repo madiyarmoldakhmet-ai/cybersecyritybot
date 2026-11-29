@@ -198,3 +198,40 @@ def test_render_sparse_clone_handles_unknown_repo_size_with_status_callback(monk
     assert outcome.success is True
     assert outcome.mode == "sparse"
     assert any("sparse-клон" in s for s in statuses)
+
+
+def test_large_js_scan_never_blocks_event_loop_health(monkeypatch, tmp_path):
+    import asyncio
+    import time
+    from aegis.scanners import sast_scanner
+
+    # Simulate a 120 KB JS bundle like vver-1200-simulator on Render 0.1 vCPU
+    big_js = "\n".join(f"function fn_{i}(x) {{ return x + {i}; }}" for i in range(3000))
+    (tmp_path / "bundle.js").write_text(big_js, encoding="utf-8")
+    monkeypatch.setenv("RENDER", "true")
+    monkeypatch.setattr(sast_scanner, "_detect_container_memory_mb", lambda: 512)
+
+    async def _run():
+        max_lag = 0.0
+        done = False
+
+        async def heartbeat():
+            nonlocal max_lag
+            while not done:
+                t0 = time.perf_counter()
+                await asyncio.sleep(0.02)
+                lag = time.perf_counter() - t0 - 0.02
+                if lag > max_lag:
+                    max_lag = lag
+
+        hb = asyncio.create_task(heartbeat())
+        try:
+            scanner = sast_scanner.SASTScanner(enable_ai_logic_llm=False, enable_ai_filter=False)
+            await scanner.scan(tmp_path)
+        finally:
+            done = True
+            await hb
+        return max_lag
+
+    lag = asyncio.run(_run())
+    assert lag < 0.5, f"Event loop blocked for {lag:.2f}s (would fail Render 5s /health check)"

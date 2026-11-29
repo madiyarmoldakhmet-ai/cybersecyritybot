@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import re
@@ -156,5 +157,6 @@ class SecretScanner:
                     pass
                 except Exception as e:
                     logger.error(f"Error scanning file {filepath}: {e}")
+                await asyncio.sleep(0)
 
         return findings

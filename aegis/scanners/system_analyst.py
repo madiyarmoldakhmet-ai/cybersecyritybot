@@ -21,6 +21,7 @@ on verified repositories (zero exploit generation; 100% static code & architectu
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
@@ -140,6 +141,9 @@ class SystemAnalystScanner:
         Call `enrich_with_findings(system_analysis, all_clean_findings)` once all scanners finish
         to compute full STRIDE breakdown and cross-file conceptual risk chains.
         """
+        return await asyncio.to_thread(self._scan_sync, target_dir)
+
+    def _scan_sync(self, target_dir: Path) -> Tuple[List[VulnerabilityFinding], Dict[str, Any]]:
         target_path = Path(target_dir).resolve()
         if not target_path.exists():
             return [], self._empty_analysis()

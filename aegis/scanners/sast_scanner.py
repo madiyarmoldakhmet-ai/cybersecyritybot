@@ -601,6 +601,7 @@ class SASTScanner:
         min_secret_entropy: float = 3.6,
         event_bus: Optional['ScanEventBus'] = None,
         enable_ai_logic_llm: Optional[bool] = None,
+        enable_ai_filter: bool = True,
     ) -> None:
         self.semgrep_config = semgrep_config or settings.semgrep_config
         self.timeout_seconds = timeout_seconds or settings.scan_timeout_seconds
@@ -608,6 +609,7 @@ class SASTScanner:
         self.sanitizer = FalsePositiveSanitizer(min_secret_entropy=min_secret_entropy)
         self.event_bus = event_bus
         self.enable_ai_logic_llm = enable_ai_logic_llm
+        self.enable_ai_filter = enable_ai_filter
 
     async def _run_command(
         self, cmd: List[str], cwd: Optional[Path] = None
@@ -670,12 +672,45 @@ class SASTScanner:
         }
         return mapping.get(bandit_sev.upper(), Severity.LOW)
 
+    @staticmethod
+    def _analyze_file_sync(
+        file_path: Path, ext: str, max_js_ast_bytes: int
+    ) -> Tuple[List[VulnerabilityFinding], List[VulnerabilityFinding], List[VulnerabilityFinding]]:
+        """Run CPU-bound pattern + Python/JS AST analysis inside a worker thread so /health never blocks."""
+        content = file_path.read_text(encoding="utf-8", errors="replace")
+        pattern_findings = MultiLanguagePatternScanner.scan_file(file_path, content)
+        py_findings: List[VulnerabilityFinding] = []
+        js_findings: List[VulnerabilityFinding] = []
+
+        if ext == ".py":
+            try:
+                tree = ast.parse(content, filename=str(file_path))
+                ast_visitor = PythonASTSecurityVisitor(file_path, content)
+                ast_visitor.visit(tree)
+                py_findings = ast_visitor.findings
+            except Exception as ast_err:
+                logger.debug(f"AST parsing skipped for {file_path}: {ast_err}")
+
+        if ext in (".js", ".jsx") and len(content) <= max_js_ast_bytes:
+            try:
+                js_tree = esprima.parseScript(content, {"loc": True, "jsx": True}).toDict()
+                js_ast_visitor = JSASTSecurityVisitor(file_path, content)
+                js_ast_visitor.visit(js_tree)
+                js_findings = js_ast_visitor.findings
+            except Exception as js_ast_err:
+                logger.debug(f"JS AST parsing skipped for {file_path}: {js_ast_err}")
+
+        return pattern_findings, py_findings, js_findings
+
     async def run_multi_language_analyzer(self, target_path: Path) -> List[VulnerabilityFinding]:
-        """Analyze multi-language source files (Dart, JS, TS, Python, JSON, YAML) with directory pruning."""
+        """Analyze multi-language source files (Dart, JS, TS, Python, JSON, YAML) without blocking the event loop."""
         findings: List[VulnerabilityFinding] = []
         emitted_progress = 0
         max_progress_events = 80
         max_file_bytes = 512_000
+        # Pure-Python esprima holds the GIL for seconds on 0.1 vCPU hosts (causing 5s /health timeouts);
+        # NextJSSecurityScanner, BackdoorScanner, SecretScanner & MultiLanguagePatternScanner still cover all JS/TS files.
+        max_js_ast_bytes = 0 if _is_low_memory_host() else 120_000
 
         for root, dirs, files in os.walk(target_path):
             # Prune ignored directories in-place to prevent os.walk from descending into them
@@ -697,62 +732,22 @@ class SASTScanner:
                         await self._emit(FileScanning(file_path=rel_display))
                         emitted_progress += 1
                     try:
-                        content = file_path.read_text(encoding="utf-8", errors="replace")
-
-                        # 1. Universal multi-language pattern checks (Dart, JS, TS, Python, Secrets, Rules)
-                        pattern_findings = MultiLanguagePatternScanner.scan_file(file_path, content)
-                        findings.extend(pattern_findings)
-                        for f in pattern_findings:
-                            await self._emit(VulnerabilityFound(
-                                severity=f.severity.value,
-                                title=f.title,
-                                file_path=f.file_path,
-                                line=f.line_start,
-                                explanation=f.description
-                            ))
-
-                        # 2. Python-specific AST security visitor
-                        if ext == ".py":
-                            try:
-                                if emitted_progress < max_progress_events:
-                                    await self._emit(CodeAnalyzing(file_path=rel_display, snippet="ast.parse() - Analyzing Python syntax tree..."))
-                                tree = ast.parse(content, filename=str(file_path))
-                                ast_visitor = PythonASTSecurityVisitor(file_path, content)
-                                ast_visitor.visit(tree)
-                                findings.extend(ast_visitor.findings)
-                                for f in ast_visitor.findings:
-                                    await self._emit(VulnerabilityFound(
-                                        severity=f.severity.value,
-                                        title=f.title,
-                                        file_path=f.file_path,
-                                        line=f.line_start,
-                                        explanation=f.description
-                                    ))
-                            except Exception as ast_err:
-                                logger.debug(f"AST parsing skipped for {file_path}: {ast_err}")
-
-                        # 3. JavaScript AST security visitor (esprima only supports JS/JSX, not TS)
-                        if ext in (".js", ".jsx") and len(content) <= 250_000:
-                            try:
-                                if emitted_progress < max_progress_events:
-                                    await self._emit(CodeAnalyzing(file_path=rel_display, snippet="esprima.parseScript() - Analyzing JS AST..."))
-                                js_tree = esprima.parseScript(content, {"loc": True, "jsx": True}).toDict()
-                                js_ast_visitor = JSASTSecurityVisitor(file_path, content)
-                                js_ast_visitor.visit(js_tree)
-                                findings.extend(js_ast_visitor.findings)
-                                for f in js_ast_visitor.findings:
-                                    await self._emit(VulnerabilityFound(
-                                        severity=f.severity.value,
-                                        title=f.title,
-                                        file_path=f.file_path,
-                                        line=f.line_start,
-                                        explanation=f.description
-                                    ))
-                            except Exception as js_ast_err:
-                                logger.debug(f"JS AST parsing skipped for {file_path}: {js_ast_err}")
-
+                        pattern_findings, py_findings, js_findings = await asyncio.to_thread(
+                            self._analyze_file_sync, file_path, ext, max_js_ast_bytes
+                        )
+                        for group in (pattern_findings, py_findings, js_findings):
+                            findings.extend(group)
+                            for f in group:
+                                await self._emit(VulnerabilityFound(
+                                    severity=f.severity.value,
+                                    title=f.title,
+                                    file_path=f.file_path,
+                                    line=f.line_start,
+                                    explanation=f.description
+                                ))
                     except Exception as e:
                         logger.debug(f"Multi-language scanner skipped {file_path}: {e}")
+                    await asyncio.sleep(0)
 
         return findings
 
@@ -1151,47 +1146,54 @@ class SASTScanner:
         if hasattr(flutter_scanner, 'event_bus'):
             flutter_scanner.event_bus = self.event_bus
 
-        # Run built-in multi-language analyzer, mobile scanner, taint engine, Next.js/JS taint,
-        # backdoor detector, business-logic auditor, system analyst, SCA, and CLI tools concurrently
-        ml_task = asyncio.create_task(self.run_multi_language_analyzer(path))
-        mobile_task = asyncio.create_task(self.mobile_scanner.scan(path))
-        taint_task = asyncio.create_task(self.run_taint_analysis(path))
-        nextjs_task = asyncio.create_task(nextjs_scanner.scan(path))
-        backdoor_task = asyncio.create_task(backdoor_scanner.scan(path))
+        # Run in-process CPU scanners sequentially in worker threads (zero GIL thrashing on 0.1 vCPU
+        # containers so /health probes always answer in <20ms) while IO/subprocess scanners run in parallel.
+        async def _run_cpu_scanners():
+            ml_res = await self.run_multi_language_analyzer(path)
+            await asyncio.sleep(0)
+            mobile_res = await self.mobile_scanner.scan(path)
+            await asyncio.sleep(0)
+            taint_res = await self.run_taint_analysis(path)
+            await asyncio.sleep(0)
+            nextjs_res = await nextjs_scanner.scan(path)
+            await asyncio.sleep(0)
+            backdoor_res = await backdoor_scanner.scan(path)
+            await asyncio.sleep(0)
+            sys_res = await system_analyst.scan(path)
+            await asyncio.sleep(0)
+            secret_res = await secret_scanner.scan(path)
+            await asyncio.sleep(0)
+            return ml_res, mobile_res, taint_res, nextjs_res, backdoor_res, sys_res, secret_res
+
+        cpu_task = asyncio.create_task(_run_cpu_scanners())
         logic_task = asyncio.create_task(logic_auditor.scan(path))
-        sys_analyst_task = asyncio.create_task(system_analyst.scan(path))
         sca_task = asyncio.create_task(sca_scanner.scan(path))
         semgrep_task = asyncio.create_task(self.run_semgrep(path))
         bandit_task = asyncio.create_task(self.run_bandit(path))
         pip_audit_task = asyncio.create_task(self.run_pip_audit(path))
-        secret_task = asyncio.create_task(secret_scanner.scan(path))
 
         (
-            ml_findings,
-            mobile_findings,
-            taint_findings,
-            nextjs_findings,
-            backdoor_findings,
+            (
+                ml_findings,
+                mobile_findings,
+                taint_findings,
+                nextjs_findings,
+                backdoor_findings,
+                (sys_findings, raw_system_analysis),
+                secret_findings,
+            ),
             logic_findings,
-            (sys_findings, raw_system_analysis),
             sca_findings,
             (semgrep_findings, semgrep_err),
             (bandit_findings, bandit_err),
             (pip_findings, pip_err),
-            secret_findings,
         ) = await asyncio.gather(
-            ml_task,
-            mobile_task,
-            taint_task,
-            nextjs_task,
-            backdoor_task,
+            cpu_task,
             logic_task,
-            sys_analyst_task,
             sca_task,
             semgrep_task,
             bandit_task,
             pip_audit_task,
-            secret_task,
             return_exceptions=False,
         )
 
@@ -1209,7 +1211,7 @@ class SASTScanner:
 
         # Flutter scan runs asynchronously now
         flutter_findings = await flutter_scanner.scan(path)
-        custom_findings = self._run_custom_rules(path, project_cfg)
+        custom_findings = await asyncio.to_thread(self._run_custom_rules, path, project_cfg)
         history_findings = await self.run_git_history(path)
 
         raw_findings: List[VulnerabilityFinding] = (
@@ -1242,7 +1244,7 @@ class SASTScanner:
 
         # Apply AI-Assisted Smart Filter to drop semantic false positives when enabled by policy
         ai_filter = AIFalsePositiveFilter()
-        if project_cfg.ai_filter and ai_filter.enabled:
+        if self.enable_ai_filter and project_cfg.ai_filter and ai_filter.enabled:
             logger.info("Running AI-Assisted Smart Filter on findings...")
             clean_findings = await ai_filter.filter_findings(clean_findings)
 

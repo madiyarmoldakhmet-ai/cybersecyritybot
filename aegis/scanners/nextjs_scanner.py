@@ -20,6 +20,7 @@ generic regex scanners miss:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
@@ -334,6 +335,9 @@ class NextJSSecurityScanner:
         self.taint = JSTaintAnalyzer()
 
     async def scan(self, target_dir: Path) -> List[VulnerabilityFinding]:
+        return await asyncio.to_thread(self._scan_sync, target_dir)
+
+    def _scan_sync(self, target_dir: Path) -> List[VulnerabilityFinding]:
         target_path = Path(target_dir).resolve()
         if not target_path.exists():
             return []

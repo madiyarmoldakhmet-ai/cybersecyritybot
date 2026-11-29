@@ -13,6 +13,7 @@ package.json lifecycle hooks, and setup.py installers:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -142,6 +143,9 @@ class BackdoorScanner:
     """Detects backdoors, reverse shells, obfuscated droppers, malicious npm hooks, and Trojan Source."""
 
     async def scan(self, target_dir: Path) -> List[VulnerabilityFinding]:
+        return await asyncio.to_thread(self._scan_sync, target_dir)
+
+    def _scan_sync(self, target_dir: Path) -> List[VulnerabilityFinding]:
         target_path = Path(target_dir).resolve()
         if not target_path.exists():
             return []

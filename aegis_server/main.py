@@ -380,89 +380,93 @@ async def autofix_and_commit_repo(req: RepoAutoFixRequest):
             err_body.update(challenge_info)
         return JSONResponse(status_code=403, content=err_body)
 
+    scan_sem, _ = _get_scan_primitives()
     work_dir = SCANS_DIR / f"autofix_{uuid.uuid4().hex[:12]}"
     repo_dir = work_dir / "repo"
-    try:
-        user_token = (req.github_token or "").strip()
-        clone_token = user_token or (settings.github_token or "")
-        outcome = await clone_repo_resilient(repo_name, repo_dir, token=clone_token)
-        if not outcome.success:
-            return JSONResponse(
-                status_code=502,
-                content={"error": outcome.error or f"Не удалось клонировать репозиторий {repo_name}."},
-            )
+    async with scan_sem:
+        try:
+            user_token = (req.github_token or "").strip()
+            clone_token = user_token or (settings.github_token or "")
+            outcome = await clone_repo_resilient(repo_name, repo_dir, token=clone_token)
+            if not outcome.success:
+                return JSONResponse(
+                    status_code=502,
+                    content={"error": outcome.error or f"Не удалось клонировать репозиторий {repo_name}."},
+                )
 
-        report = await SelfHealer(enable_llm_fallback=True).heal(repo_dir)
-        verified_fixes = [f for f in report.fixes if f.verified and f.patched_content is not None]
+            max_llm = 2 if os.environ.get("RENDER", "").strip().lower() == "true" else 3
+            report = await SelfHealer(enable_llm_fallback=True, max_llm_files=max_llm).heal(repo_dir)
+            verified_fixes = [f for f in report.fixes if f.verified and f.patched_content is not None]
 
-        commit_result: Dict[str, Any] = {
-            "committed": False,
-            "needs_token": False,
-            "direct_commit": req.direct_commit,
-            "branch_name": None,
-            "base_branch": None,
-            "commit_sha": None,
-            "commit_url": None,
-            "pull_request_url": None,
-            "files_committed": [],
-            "token_create_url": _GH_TOKEN_CREATE_URL,
-            "commit_message": "",
-        }
+            commit_result: Dict[str, Any] = {
+                "committed": False,
+                "needs_token": False,
+                "direct_commit": req.direct_commit,
+                "branch_name": None,
+                "base_branch": None,
+                "commit_sha": None,
+                "commit_url": None,
+                "pull_request_url": None,
+                "files_committed": [],
+                "token_create_url": _GH_TOKEN_CREATE_URL,
+                "commit_message": "",
+            }
 
-        if not verified_fixes:
-            commit_result["commit_message"] = (
-                "Авто-фиксер проверил код: безопасных автоматических патчей не найдено "
-                "(оставшиеся пункты требуют ручного ревью — смотри детали ниже)."
-            )
-        elif req.commit_to_github and user_token:
-            file_updates = [(f.file_path, f.patched_content or "") for f in verified_fixes]
-            summary_lines = [
-                f"{f.file_path}: {', '.join(f.fixers)} ({len(f.fixed_findings)} испр.)"
-                for f in verified_fixes
-            ]
-            gh_res = await PullRequestCreator.commit_multi_file_fixes(
-                token=user_token,
-                repo_identifier=repo_name,
-                file_updates=file_updates,
-                summary_lines=summary_lines,
-                before_score=report.before_score,
-                after_score=report.after_score,
-                before_grade=report.before_grade,
-                after_grade=report.after_grade,
-                fixed_count=report.fixed_count,
-                direct_commit=req.direct_commit,
-                commit_message=req.commit_message,
-            )
-            commit_result.update({
-                "committed": bool(gh_res.get("committed")),
-                "needs_token": not bool(gh_res.get("committed")),
-                "direct_commit": bool(gh_res.get("direct_commit", req.direct_commit)),
-                "branch_name": gh_res.get("branch_name"),
-                "base_branch": gh_res.get("base_branch"),
-                "commit_sha": gh_res.get("commit_sha"),
-                "commit_url": gh_res.get("commit_url"),
-                "pull_request_url": gh_res.get("pull_request_url"),
-                "files_committed": gh_res.get("files_committed") or [],
-                "commit_message": gh_res.get("message") or "",
-            })
-        else:
-            commit_result["needs_token"] = True
-            commit_result["commit_message"] = (
-                f"Найдено и подтверждено пересканированием {report.fixed_count} исправлений "
-                f"в {len(verified_fixes)} файл(ах). Вставь GitHub Token (scope repo) — "
-                f"я сама запушу атомарный коммит в `{repo_name}`!"
-            )
+            if not verified_fixes:
+                commit_result["commit_message"] = (
+                    "Авто-фиксер проверил код: безопасных автоматических патчей не найдено "
+                    "(оставшиеся пункты требуют ручного ревью — смотри детали ниже)."
+                )
+            elif req.commit_to_github and user_token:
+                file_updates = [(f.file_path, f.patched_content or "") for f in verified_fixes]
+                summary_lines = [
+                    f"{f.file_path}: {', '.join(f.fixers)} ({len(f.fixed_findings)} испр.)"
+                    for f in verified_fixes
+                ]
+                gh_res = await PullRequestCreator.commit_multi_file_fixes(
+                    token=user_token,
+                    repo_identifier=repo_name,
+                    file_updates=file_updates,
+                    summary_lines=summary_lines,
+                    before_score=report.before_score,
+                    after_score=report.after_score,
+                    before_grade=report.before_grade,
+                    after_grade=report.after_grade,
+                    fixed_count=report.fixed_count,
+                    direct_commit=req.direct_commit,
+                    commit_message=req.commit_message,
+                )
+                commit_result.update({
+                    "committed": bool(gh_res.get("committed")),
+                    "needs_token": not bool(gh_res.get("committed")),
+                    "direct_commit": bool(gh_res.get("direct_commit", req.direct_commit)),
+                    "branch_name": gh_res.get("branch_name"),
+                    "base_branch": gh_res.get("base_branch"),
+                    "commit_sha": gh_res.get("commit_sha"),
+                    "commit_url": gh_res.get("commit_url"),
+                    "pull_request_url": gh_res.get("pull_request_url"),
+                    "files_committed": gh_res.get("files_committed") or [],
+                    "commit_message": gh_res.get("message") or "",
+                })
+            else:
+                commit_result["needs_token"] = True
+                commit_result["commit_message"] = (
+                    f"Найдено и подтверждено пересканированием {report.fixed_count} исправлений "
+                    f"в {len(verified_fixes)} файл(ах). Вставь GitHub Token (scope repo) — "
+                    f"я сама запушу атомарный коммит в `{repo_name}`!"
+                )
 
-        return {
-            "status": "success",
-            "repo_name": repo_name,
-            "fixed_count": report.fixed_count,
-            **report.model_dump(),
-            **commit_result,
-        }
-    finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
-        logger.info("Код удалён с сервера (autofix)")
+            return {
+                "status": "success",
+                "repo_name": repo_name,
+                "fixed_count": report.fixed_count,
+                **report.model_dump(),
+                **commit_result,
+            }
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            gc.collect()
+            logger.info("Код удалён с сервера (autofix)")
 
 
 @app.post("/api/scan/upload")

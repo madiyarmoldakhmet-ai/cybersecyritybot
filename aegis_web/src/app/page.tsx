@@ -1385,18 +1385,22 @@ export default function Home() {
 
     try {
       const cachedProof = loadVerifiedProof(clean)?.proofToken;
-      const res = await apiFetch('/api/repo/autofix', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          github_url: clean,
-          proof_token: authorship.proofToken || cachedProof || undefined,
-          github_token: effectiveToken || undefined,
-          commit_to_github: true,
-          direct_commit: Boolean(opts?.directCommit),
-          require_ownership: requireOwnership,
-        }),
-      });
+      const res = await apiFetch(
+        '/api/repo/autofix',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            github_url: clean,
+            proof_token: authorship.proofToken || cachedProof || undefined,
+            github_token: effectiveToken || undefined,
+            commit_to_github: true,
+            direct_commit: Boolean(opts?.directCommit),
+            require_ownership: requireOwnership,
+          }),
+        },
+        { retries: 1 }
+      );
       const { data: rawData, parseError } = await safeReadJson<
         Partial<ChatCommitCard> & {
           error?: string;

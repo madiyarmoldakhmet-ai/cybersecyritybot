@@ -4,6 +4,7 @@ Computes security score, produces local AI / fallback executive summary,
 writes Markdown + PDF compliance reports, and records observability metrics.
 """
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from typing import Optional, Type
@@ -88,7 +89,7 @@ async def finalize_scan_audit(
             commit_url=commit_url,
             risk=risk,
         )
-        paths = writer_cls().write(report)
+        paths = await asyncio.to_thread(writer_cls().write, report)
         primary = paths.pdf or paths.markdown
         report_name = primary.name
         report_md_path = str(paths.markdown)

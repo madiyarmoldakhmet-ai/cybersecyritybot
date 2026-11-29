@@ -7,6 +7,7 @@ Deep specialized static analysis for:
 - iOS Info.plist security (NSAllowsArbitraryLoads / ATS bypass)
 """
 
+import asyncio
 import os
 import re
 from pathlib import Path
@@ -23,7 +24,10 @@ class MobileSecurityScanner:
         self.sanitizer = FalsePositiveSanitizer()
 
     async def scan(self, repo_dir: Path) -> List[VulnerabilityFinding]:
-        """Scan repository for Mobile DevSecOps vulnerabilities."""
+        """Scan repository for Mobile DevSecOps vulnerabilities without blocking the event loop."""
+        return await asyncio.to_thread(self._scan_sync, repo_dir)
+
+    def _scan_sync(self, repo_dir: Path) -> List[VulnerabilityFinding]:
         findings: List[VulnerabilityFinding] = []
         target_path = Path(repo_dir).resolve()
 

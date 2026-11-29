@@ -629,8 +629,8 @@ class SelfHealer:
             return await self._scan_fn(path)
         from aegis.scanners.sast_scanner import SASTScanner
 
-        # Disable Stage-B LLM inside sandbox re-scans to keep verification deterministic & fast
-        return await SASTScanner(enable_ai_logic_llm=False).scan(path)
+        # Disable Stage-B LLM and AI filter inside sandbox re-scans to keep verification deterministic & fast
+        return await SASTScanner(enable_ai_logic_llm=False, enable_ai_filter=False).scan(path)
 
     async def _llm_propose_patch(
         self,
@@ -662,9 +662,9 @@ class SelfHealer:
                 user_prompt,
                 temperature=0.05,
                 max_tokens=3200,
-                timeout=45.0,
+                timeout=20.0,
                 task_label=f"AutoFixLLM:{rel_path}",
-                deep_reasoning=True,
+                deep_reasoning=False,
             )
 
         if not raw:
