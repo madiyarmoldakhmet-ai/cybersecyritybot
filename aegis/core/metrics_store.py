@@ -92,13 +92,15 @@ class MetricsStore:
         self._lock = threading.Lock()
         self._summary_cache: Optional[tuple[int, float, DashboardMetrics]] = None
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
             conn.executescript(_SCHEMA)
 
     def _invalidate_cache(self) -> None:
         self._summary_cache = None
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=5)
+        conn = sqlite3.connect(self.db_path, timeout=15)
         conn.row_factory = sqlite3.Row
         return conn
 

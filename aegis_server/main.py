@@ -174,7 +174,7 @@ def _get_scan_primitives() -> tuple[asyncio.Semaphore, asyncio.Lock]:
     loop = asyncio.get_running_loop()
     if _SCAN_LIMITER_LOOP is not loop or _SCAN_SEMAPHORE is None or _DEMO_LOCK is None:
         _SCAN_LIMITER_LOOP = loop
-        _SCAN_SEMAPHORE = asyncio.Semaphore(2)
+        _SCAN_SEMAPHORE = asyncio.Semaphore(4)
         _DEMO_LOCK = asyncio.Lock()
     return _SCAN_SEMAPHORE, _DEMO_LOCK
 
@@ -230,9 +230,9 @@ async def scan_repo_http(req: ScanRequest):
     scan_sem, _ = _get_scan_primitives()
     scan_uuid = uuid.uuid4().hex[:12]
     repo_dir = SCANS_DIR / f"repo_{scan_uuid}"
-    async with scan_sem:
-        try:
-            clone_token = (req.github_token or "").strip() or (settings.github_token or "")
+    try:
+        clone_token = (req.github_token or "").strip() or (settings.github_token or "")
+        async with scan_sem:
             outcome = await clone_repo_resilient(repo_name, repo_dir, token=clone_token)
             if not outcome.success:
                 return JSONResponse(
@@ -250,28 +250,29 @@ async def scan_repo_http(req: ScanRequest):
             )
             scanner = SASTScanner(event_bus=ScanEventBus(scan_id=scan_uuid))
             result = await scanner.scan(repo_dir)
-            artifacts = await finalize_scan_audit(
-                result,
-                repo_name=repo_name,
-                commit_sha=commit_sha,
-                branch=branch,
-                author=author,
-                commit_url=f"https://github.com/{repo_name}/commit/{commit_sha}" if len(commit_sha) == 40 else None,
-            )
-            payload = _build_scan_payload(
-                result, repo_name, artifacts, commit_sha=commit_sha, branch=branch, author=author, commits=commits
-            )
-            payload.update({
-                "authorship_verified": auth_verified,
-                "authorship_status": auth_status,
-                "authorship_actor": auth_actor,
-                "can_create_pr": can_create_pr,
-            })
-            return payload
-        finally:
-            shutil.rmtree(repo_dir, ignore_errors=True)
-            gc.collect()
-            logger.info("Код удалён с сервера")
+
+        artifacts = await finalize_scan_audit(
+            result,
+            repo_name=repo_name,
+            commit_sha=commit_sha,
+            branch=branch,
+            author=author,
+            commit_url=f"https://github.com/{repo_name}/commit/{commit_sha}" if len(commit_sha) == 40 else None,
+        )
+        payload = _build_scan_payload(
+            result, repo_name, artifacts, commit_sha=commit_sha, branch=branch, author=author, commits=commits
+        )
+        payload.update({
+            "authorship_verified": auth_verified,
+            "authorship_status": auth_status,
+            "authorship_actor": auth_actor,
+            "can_create_pr": can_create_pr,
+        })
+        return payload
+    finally:
+        shutil.rmtree(repo_dir, ignore_errors=True)
+        gc.collect()
+        logger.info("Код удалён с сервера")
 
 
 @app.post("/api/scan/demo")
@@ -688,14 +689,15 @@ async def websocket_scan(websocket: WebSocket):
                 repo_name=repo_name,
                 token=clone_token,
             )
-            artifacts = await finalize_scan_audit(
-                result,
-                repo_name=repo_name,
-                commit_sha=commit_sha,
-                branch=branch,
-                author=author,
-                commit_url=f"https://github.com/{repo_name}/commit/{commit_sha}" if len(commit_sha) == 40 else None,
-            )
+
+        artifacts = await finalize_scan_audit(
+            result,
+            repo_name=repo_name,
+            commit_sha=commit_sha,
+            branch=branch,
+            author=author,
+            commit_url=f"https://github.com/{repo_name}/commit/{commit_sha}" if len(commit_sha) == 40 else None,
+        )
         sev_counts = {sev.value: count for sev, count in result.findings_by_severity.items()}
         await websocket.send_json({
             "event_type": "ScanResult",
