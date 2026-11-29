@@ -154,6 +154,10 @@ class Settings(BaseSettings):
     )
 
     # Scanner Settings
+    semgrep_enabled: bool = Field(
+        default=True,
+        description="Enable external Semgrep CLI scanner (automatically skipped on <=1 GB RAM containers to prevent OOM)"
+    )
     semgrep_config: str = Field(
         default="auto",
         description="Semgrep ruleset config (e.g. 'auto', 'p/ci', 'p/security-audit')"

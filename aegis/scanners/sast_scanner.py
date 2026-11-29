@@ -564,6 +564,33 @@ class JSASTSecurityVisitor:
                 self.visit(item)
 
 
+def _detect_container_memory_mb() -> Optional[int]:
+    """Read Linux cgroup memory limit in MiB when running inside a container (Render/Docker)."""
+    for cgroup_path in (
+        Path("/sys/fs/cgroup/memory.max"),
+        Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+    ):
+        try:
+            raw = cgroup_path.read_text(encoding="utf-8").strip()
+            if not raw or raw == "max":
+                continue
+            limit_bytes = int(raw)
+            if 0 < limit_bytes < 10**12:
+                return max(1, limit_bytes // (1024 * 1024))
+        except Exception:
+            continue
+    return None
+
+
+def _is_low_memory_host() -> bool:
+    """Return True on <=1 GiB containers (e.g. Render Free 512 MB) where Semgrep (~350 MB RSS) triggers OOM 502."""
+    if os.environ.get("RENDER", "").strip().lower() == "true":
+        mem_mb = _detect_container_memory_mb()
+        return mem_mb is None or mem_mb <= 1024
+    mem_mb = _detect_container_memory_mb()
+    return mem_mb is not None and mem_mb <= 1024
+
+
 class SASTScanner:
     """Orchestrates multi-language static analysis tools, mobile DevSecOps rules, and dependency vulnerability scanners."""
 
@@ -730,7 +757,14 @@ class SASTScanner:
         return findings
 
     async def run_semgrep(self, target_path: Path) -> Tuple[List[VulnerabilityFinding], Optional[str]]:
-        """Run Semgrep SAST scan over the target directory with excluded paths."""
+        """Run Semgrep SAST scan over the target directory with excluded paths and OOM protection."""
+        if not settings.semgrep_enabled or _is_low_memory_host():
+            logger.info(
+                "Skipping external Semgrep CLI on constrained-RAM host to prevent OOM; "
+                "13 native AST/SAST/Mobile/Flutter/Secret/SCA scanners remain active."
+            )
+            return [], None
+
         if not shutil.which("semgrep"):
             return [], "Semgrep binary not found in PATH."
 
@@ -745,11 +779,19 @@ class SASTScanner:
             f"--config={self.semgrep_config}",
             "--json",
             "--quiet",
+            "--jobs=1",
+            "--max-memory=512",
+            "--max-target-bytes=500000",
             *exclude_args,
             str(target_path.resolve()),
         ]
 
-        retcode, stdout, stderr = await self._run_command(cmd)
+        prev_timeout = self.timeout_seconds
+        self.timeout_seconds = min(prev_timeout, 45)
+        try:
+            retcode, stdout, stderr = await self._run_command(cmd)
+        finally:
+            self.timeout_seconds = prev_timeout
         if not stdout.strip():
             return [], stderr.strip() or None
 
@@ -800,9 +842,18 @@ class SASTScanner:
             return [], f"Semgrep parse error: {e}"
 
     async def run_bandit(self, target_path: Path) -> Tuple[List[VulnerabilityFinding], Optional[str]]:
-        """Run Bandit security linter with excluded directories."""
+        """Run Bandit security linter with excluded directories (only when Python files exist)."""
         if not shutil.which("bandit"):
             return [], "Bandit binary not found in PATH."
+
+        has_python_files = False
+        for root, dirs, files in os.walk(target_path):
+            dirs[:] = [d for d in dirs if d not in IGNORED_DIRS and not d.startswith(".")]
+            if any(f.endswith(".py") for f in files):
+                has_python_files = True
+                break
+        if not has_python_files:
+            return [], None
 
         exclude_str = ",".join(IGNORED_DIRS)
         cmd = [

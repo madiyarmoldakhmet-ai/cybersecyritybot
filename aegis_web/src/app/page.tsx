@@ -1139,16 +1139,20 @@ export default function Home() {
     const effectiveGithubToken = overrideAuth?.githubToken ?? authorship.githubToken;
     const effectiveProofToken = overrideAuth?.proofToken ?? authorship.proofToken ?? cachedProof;
     try {
-      const res = await apiFetch('/api/scan/repo', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          github_url: clean,
-          github_token: effectiveGithubToken || undefined,
-          proof_token: effectiveProofToken || undefined,
-          require_ownership: requireOwnership,
-        }),
-      });
+      const res = await apiFetch(
+        '/api/scan/repo',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            github_url: clean,
+            github_token: effectiveGithubToken || undefined,
+            proof_token: effectiveProofToken || undefined,
+            require_ownership: requireOwnership,
+          }),
+        },
+        { retries: 1 }
+      );
       const { data: rawData, parseError } = await safeReadJson<
         ScanApiPayload & {
           error?: string;

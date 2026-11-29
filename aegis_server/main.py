@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import json
 import logging
 import os
@@ -269,6 +270,7 @@ async def scan_repo_http(req: ScanRequest):
             return payload
         finally:
             shutil.rmtree(repo_dir, ignore_errors=True)
+            gc.collect()
             logger.info("Код удалён с сервера")
 
 
@@ -639,55 +641,57 @@ async def websocket_scan(websocket: WebSocket):
         async def _emit_clone_status(msg: str) -> None:
             await websocket.send_json({"event_type": "SystemLog", "message": msg})
 
-        outcome = await clone_repo_resilient(
-            repo_name, repo_dir, token=clone_token, on_status=_emit_clone_status
-        )
-        if not outcome.success:
-            await websocket.send_json({
-                "event_type": "SystemError",
-                "message": outcome.error or f"Не удалось клонировать репозиторий {repo_name}.",
-            })
-            await websocket.close()
-            return
+        scan_sem, _ = _get_scan_primitives()
+        async with scan_sem:
+            outcome = await clone_repo_resilient(
+                repo_name, repo_dir, token=clone_token, on_status=_emit_clone_status
+            )
+            if not outcome.success:
+                await websocket.send_json({
+                    "event_type": "SystemError",
+                    "message": outcome.error or f"Не удалось клонировать репозиторий {repo_name}.",
+                })
+                await websocket.close()
+                return
 
-        if outcome.mode == "sparse" and outcome.files_checked_out:
-            await websocket.send_json({
-                "event_type": "SystemLog",
-                "message": f"Загружено {outcome.files_checked_out} ключевых файлов исходного кода — запускаю SAST & Secret Engine...",
-            })
-            
-        event_bus = ScanEventBus(scan_id=scan_uuid)
-        scanner = SASTScanner(event_bus=event_bus)
+            if outcome.mode == "sparse" and outcome.files_checked_out:
+                await websocket.send_json({
+                    "event_type": "SystemLog",
+                    "message": f"Загружено {outcome.files_checked_out} ключевых файлов исходного кода — запускаю SAST & Secret Engine...",
+                })
 
-        async def _run_and_finish():
-            try:
-                return await scanner.scan(repo_dir)
-            finally:
-                if not event_bus._completed:
-                    await event_bus.complete(total_findings=0, duration_seconds=0.0)
+            event_bus = ScanEventBus(scan_id=scan_uuid)
+            scanner = SASTScanner(event_bus=event_bus)
 
-        scan_task = asyncio.create_task(_run_and_finish())
-        
-        async for event in event_bus.subscribe():
-            await websocket.send_json(event.model_dump(mode="json"))
-            
-        result = await scan_task
-        commit_sha, branch, author, commits = await _extract_git_metadata(
-            repo_dir,
-            fallback_sha=scan_uuid[:12],
-            fallback_branch="main",
-            fallback_author=auth_actor,
-            repo_name=repo_name,
-            token=clone_token,
-        )
-        artifacts = await finalize_scan_audit(
-            result,
-            repo_name=repo_name,
-            commit_sha=commit_sha,
-            branch=branch,
-            author=author,
-            commit_url=f"https://github.com/{repo_name}/commit/{commit_sha}" if len(commit_sha) == 40 else None,
-        )
+            async def _run_and_finish():
+                try:
+                    return await scanner.scan(repo_dir)
+                finally:
+                    if not event_bus._completed:
+                        await event_bus.complete(total_findings=0, duration_seconds=0.0)
+
+            scan_task = asyncio.create_task(_run_and_finish())
+
+            async for event in event_bus.subscribe():
+                await websocket.send_json(event.model_dump(mode="json"))
+
+            result = await scan_task
+            commit_sha, branch, author, commits = await _extract_git_metadata(
+                repo_dir,
+                fallback_sha=scan_uuid[:12],
+                fallback_branch="main",
+                fallback_author=auth_actor,
+                repo_name=repo_name,
+                token=clone_token,
+            )
+            artifacts = await finalize_scan_audit(
+                result,
+                repo_name=repo_name,
+                commit_sha=commit_sha,
+                branch=branch,
+                author=author,
+                commit_url=f"https://github.com/{repo_name}/commit/{commit_sha}" if len(commit_sha) == 40 else None,
+            )
         sev_counts = {sev.value: count for sev, count in result.findings_by_severity.items()}
         await websocket.send_json({
             "event_type": "ScanResult",
@@ -730,6 +734,7 @@ async def websocket_scan(websocket: WebSocket):
         if repo_dir.exists():
             shutil.rmtree(repo_dir, ignore_errors=True)
             logger.info("Код удалён с сервера")
+        gc.collect()
         try:
             await websocket.close()
         except Exception as close_err:

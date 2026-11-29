@@ -149,3 +149,22 @@ def test_dast_verifies_tls_by_default(clean_env):
 
     assert HTTPSecurityScanner().verify_tls is True
     assert HTTPSecurityScanner(verify_tls=False).verify_tls is False
+
+
+def test_semgrep_oom_guard_and_bandit_skip_non_python(monkeypatch, tmp_path):
+    import asyncio
+    from aegis.scanners import sast_scanner
+
+    (tmp_path / "main.dart").write_text("void main() {}\n", encoding="utf-8")
+    monkeypatch.setenv("RENDER", "true")
+    monkeypatch.setattr(sast_scanner, "_detect_container_memory_mb", lambda: 512)
+    assert sast_scanner._is_low_memory_host() is True
+
+    scanner = sast_scanner.SASTScanner()
+    semgrep_findings, semgrep_err = asyncio.run(scanner.run_semgrep(tmp_path))
+    assert semgrep_findings == []
+    assert semgrep_err is None
+
+    bandit_findings, bandit_err = asyncio.run(scanner.run_bandit(tmp_path))
+    assert bandit_findings == []
+    assert bandit_err is None

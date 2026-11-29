@@ -312,11 +312,15 @@ async def clone_repo_resilient(
     )
 
     repo_size_kb = await fetch_github_repo_size_kb(repo_name, token=clean_token)
-    is_large_repo = repo_size_kb is not None and repo_size_kb > LARGE_REPO_THRESHOLD_KB
+    is_render = os.environ.get("RENDER", "").strip().lower() == "true"
+    is_large_repo = (
+        (repo_size_kb is not None and repo_size_kb > (5_000 if is_render else LARGE_REPO_THRESHOLD_KB))
+        or (is_render and repo_size_kb is None)
+    )
 
     # Tier 1: Bounded multi-commit clone for small/medium repositories
     if not is_large_repo:
-        clone_depth = str(max(1, min(settings.webhook_clone_depth, 25)))
+        clone_depth = str(max(1, min(settings.webhook_clone_depth, 8 if is_render else 25)))
         logger.info(f"Cloning {repo_name} (depth={clone_depth}, size_kb={repo_size_kb}) into {dest_dir}...")
         try:
             rc, _, stderr = await _run_git(
@@ -356,8 +360,11 @@ async def clone_repo_resilient(
         except Exception as exc:
             logger.error(f"Error during git clone for {repo_name}: {type(exc).__name__}: {exc}")
     else:
-        size_mb = (repo_size_kb or 0) / 1024.0
-        logger.info(f"Large repository detected ({repo_name}: {size_mb:.1f} MB) — using code-only sparse clone.")
+        if repo_size_kb is not None:
+            size_mb = repo_size_kb / 1024.0
+            logger.info(f"Large repository detected ({repo_name}: {size_mb:.1f} MB) — using code-only sparse clone.")
+        else:
+            logger.info(f"Using fast code-only sparse clone for {repo_name} on cloud host.")
         if on_status:
             await on_status(
                 f"Репозиторий крупный ({size_mb:.1f} МБ) — включаю быстрый sparse-клон только исходного кода..."
