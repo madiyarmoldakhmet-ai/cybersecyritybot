@@ -68,7 +68,15 @@ export function AuthorshipPanel({
 }: AuthorshipPanelProps) {
   const baseId = useId();
   const [method, setMethod] = useState<VerifyMethod>('challenge');
-  const [tokenInput, setTokenInput] = useState(authorship.githubToken || '');
+  const [tokenInput, setTokenInput] = useState(() => {
+    if (authorship.githubToken) return authorship.githubToken;
+    if (typeof window === 'undefined') return '';
+    try {
+      return window.sessionStorage.getItem('cg_session_gh_token') || '';
+    } catch {
+      return '';
+    }
+  });
   const [showToken, setShowToken] = useState(false);
   const [localChallengeCode, setLocalChallengeCode] = useState('');
   const [localVerifyUrl, setLocalVerifyUrl] = useState('');
@@ -358,33 +366,72 @@ export function AuthorshipPanel({
 
       {method === 'token' ? (
         <div className="space-y-2">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <label htmlFor={`${baseId}-gh-token`} className="font-mono text-[11.5px] text-[var(--color-muted-soft)]">
-              GitHub Token (для приватных и публичных репо)
+              GitHub Token (приватные и авто-коммит)
             </label>
+            <div className="flex items-center gap-2.5">
+              <a
+                href="https://github.com/settings/tokens/new?scopes=repo&description=Commit+Guardian"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-mono text-[11px] text-[#56d4b2] hover:underline inline-flex items-center gap-1"
+              >
+                <span>Создать Token (1 клик)</span>
+                <ExternalLink className="w-3 h-3" aria-hidden="true" />
+              </a>
+              <button
+                type="button"
+                aria-pressed={showToken}
+                onClick={() => setShowToken((v) => !v)}
+                className="font-mono text-[11px] text-[var(--color-muted-soft)] hover:text-[var(--color-ink)] inline-flex items-center gap-1 cursor-pointer"
+              >
+                {showToken ? <EyeOff className="w-3 h-3" aria-hidden="true" /> : <Eye className="w-3 h-3" aria-hidden="true" />}
+                <span>{showToken ? 'Скрыть' : 'Показать'}</span>
+              </button>
+            </div>
+          </div>
+          <div className="flex gap-1.5">
+            <input
+              id={`${baseId}-gh-token`}
+              name="github_token"
+              type={showToken ? 'text' : 'password'}
+              autoComplete="new-password"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              value={tokenInput}
+              onChange={(e) => {
+                setTokenInput(e.target.value);
+                try {
+                  if (e.target.value.trim()) {
+                    window.sessionStorage.setItem('cg_session_gh_token', e.target.value.trim());
+                  }
+                } catch {
+                  // ignore
+                }
+              }}
+              placeholder="ghp_... или github_pat_..."
+              className="pixel-input flex-1 min-w-0 min-h-10 px-3 py-1.5 bg-[var(--color-panel)] focus:border-[#56d4b2] text-sm font-mono text-[var(--color-ink)] placeholder:text-[var(--color-faint)] focus:outline-none"
+            />
             <button
               type="button"
-              aria-pressed={showToken}
-              onClick={() => setShowToken((v) => !v)}
-              className="font-mono text-[11px] text-[var(--color-muted-soft)] hover:text-[var(--color-ink)] inline-flex items-center gap-1 cursor-pointer"
+              onClick={async () => {
+                try {
+                  const clip = (await navigator.clipboard.readText()).trim();
+                  if (clip) {
+                    setTokenInput(clip);
+                    window.sessionStorage.setItem('cg_session_gh_token', clip);
+                  }
+                } catch {
+                  setErrorMsg('Нажми Ctrl+V / Cmd+V в поле токена.');
+                }
+              }}
+              className="pixel-btn min-h-10 px-3 bg-[var(--color-panel)] font-mono text-xs text-[var(--color-ink)] cursor-pointer shrink-0"
             >
-              {showToken ? <EyeOff className="w-3 h-3" aria-hidden="true" /> : <Eye className="w-3 h-3" aria-hidden="true" />}
-              <span>{showToken ? 'Скрыть' : 'Показать'}</span>
+              Вставить
             </button>
           </div>
-          <input
-            id={`${baseId}-gh-token`}
-            name="github_token"
-            type={showToken ? 'text' : 'password'}
-            autoComplete="new-password"
-            autoCorrect="off"
-            autoCapitalize="none"
-            spellCheck={false}
-            value={tokenInput}
-            onChange={(e) => setTokenInput(e.target.value)}
-            placeholder="ghp_... или github_pat_..."
-            className="pixel-input w-full min-h-10 px-3 py-1.5 bg-[var(--color-panel)] focus:border-[#56d4b2] text-sm font-mono text-[var(--color-ink)] placeholder:text-[var(--color-faint)] focus:outline-none"
-          />
           <button
             type="button"
             disabled={verifying}

@@ -607,6 +607,9 @@ function InlineVerifyCard({
   );
 }
 
+const SESSION_GH_TOKEN_KEY = 'cg_session_gh_token';
+const GH_TOKEN_RE = /^(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}$/;
+
 function InlineCommitCard({
   card,
   messageId,
@@ -618,8 +621,52 @@ function InlineCommitCard({
   isHealing?: boolean;
   onCommitWithToken?: (repoName: string, opts?: { githubToken?: string; directCommit?: boolean; messageId?: string }) => void;
 }) {
-  const [token, setToken] = useState('');
+  const [token, setToken] = useState(() => {
+    if (typeof window === 'undefined') return '';
+    try {
+      return window.sessionStorage.getItem(SESSION_GH_TOKEN_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
   const [directCommit, setDirectCommit] = useState(Boolean(card.directCommit));
+  const [clipNotice, setClipNotice] = useState('');
+  const waitingForTokenRef = useRef(false);
+
+  const tryReadTokenFromClipboard = async () => {
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.readText) return false;
+    try {
+      const clip = (await navigator.clipboard.readText()).trim();
+      if (GH_TOKEN_RE.test(clip)) {
+        setToken(clip);
+        try {
+          window.sessionStorage.setItem(SESSION_GH_TOKEN_KEY, clip);
+        } catch {
+          // ignore
+        }
+        setClipNotice('Токен подхвачен из буфера обмена — жми «Закоммитить»!');
+        return true;
+      }
+    } catch {
+      // browser requires click gesture or denied clipboard read
+    }
+    return false;
+  };
+
+  useEffect(() => {
+    const onFocus = () => {
+      if (!waitingForTokenRef.current) return;
+      waitingForTokenRef.current = false;
+      void tryReadTokenFromClipboard();
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, []);
+
+  const trimmedToken = token.trim();
+  const tokenLooksInvalid =
+    Boolean(trimmedToken) &&
+    (trimmedToken.length < 16 || /[:/@\s]/.test(trimmedToken));
 
   return (
     <div className="pixel-card !border-[#47d18c] mt-1.5 bg-[var(--color-canvas)] p-3.5 space-y-3 text-xs">
@@ -733,6 +780,9 @@ function InlineCommitCard({
               }
               target="_blank"
               rel="noopener noreferrer"
+              onClick={() => {
+                waitingForTokenRef.current = true;
+              }}
               className="font-mono text-[11px] text-[#56d4b2] hover:underline inline-flex items-center gap-1"
             >
               <span>Создать Token (1 клик)</span>
@@ -740,13 +790,38 @@ function InlineCommitCard({
             </a>
           </div>
 
-          <input
-            type="password"
-            value={token}
-            onChange={(e) => setToken(e.target.value)}
-            placeholder="Вставь GitHub Token (ghp_... с правом repo) — не сохраняется на сервере"
-            className="pixel-input w-full min-h-8 px-2.5 py-1.5 bg-[var(--color-canvas)] focus:border-[#47d18c] text-xs font-mono text-[var(--color-ink)] placeholder:text-[var(--color-faint)] focus:outline-none"
-          />
+          <div className="flex gap-1.5">
+            <input
+              type="password"
+              value={token}
+              onChange={(e) => {
+                setToken(e.target.value);
+                setClipNotice('');
+              }}
+              placeholder="Вставь GitHub Token (ghp_... с правом repo) — не сохраняется на сервере"
+              className="pixel-input flex-1 min-w-0 min-h-8 px-2.5 py-1.5 bg-[var(--color-canvas)] focus:border-[#47d18c] text-xs font-mono text-[var(--color-ink)] placeholder:text-[var(--color-faint)] focus:outline-none"
+            />
+            <button
+              type="button"
+              onClick={async () => {
+                const ok = await tryReadTokenFromClipboard();
+                if (!ok) {
+                  setClipNotice('Скопируй токен вида ghp_... на GitHub и нажми «Вставить» или Ctrl+V.');
+                }
+              }}
+              className="pixel-btn min-h-8 px-2.5 bg-[var(--color-panel)] font-mono text-[11px] text-[var(--color-ink)] cursor-pointer shrink-0"
+            >
+              Вставить
+            </button>
+          </div>
+          {tokenLooksInvalid && (
+            <p className="font-mono text-[11px] text-[#ff8573]">
+              Это не токен GitHub — нужен ключ вида <code>ghp_...</code> или <code>github_pat_...</code> (без ссылок и пробелов).
+            </p>
+          )}
+          {!tokenLooksInvalid && clipNotice && (
+            <p className="font-mono text-[11px] text-[#5ee8a7]">{clipNotice}</p>
+          )}
 
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="inline-flex border-2 border-[var(--color-line)] p-0.5 bg-[var(--color-canvas)] font-mono text-[11px]">
@@ -778,14 +853,19 @@ function InlineCommitCard({
 
             <button
               type="button"
-              disabled={!token.trim() || isHealing}
-              onClick={() =>
+              disabled={!trimmedToken || tokenLooksInvalid || isHealing}
+              onClick={() => {
+                try {
+                  window.sessionStorage.setItem(SESSION_GH_TOKEN_KEY, trimmedToken);
+                } catch {
+                  // ignore
+                }
                 onCommitWithToken(card.repoName, {
-                  githubToken: token.trim(),
+                  githubToken: trimmedToken,
                   directCommit,
                   messageId,
-                })
-              }
+                });
+              }}
               className="pixel-btn-emerald min-h-8 px-3 py-1.5 disabled:opacity-45 font-mono text-[11.5px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
             >
               <GitCommitHorizontal className="w-3.5 h-3.5" aria-hidden="true" />

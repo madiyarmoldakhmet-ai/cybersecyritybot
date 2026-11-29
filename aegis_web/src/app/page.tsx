@@ -261,6 +261,45 @@ export default function Home() {
   const requireOwnership = true;
   const [repoScanUrl, setRepoScanUrl] = useState('');
 
+  // Support instant token prefill from URL (#token=ghp_... or ?token=ghp_...) or sessionStorage, scrubbing the URL immediately
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+    const queryParams = new URLSearchParams(window.location.search);
+    const urlToken = (hashParams.get('token') || queryParams.get('token') || '').trim();
+    const urlRepo = (hashParams.get('repo') || queryParams.get('repo') || '').trim();
+    let storedToken = '';
+    try {
+      storedToken = window.sessionStorage.getItem('cg_session_gh_token') || '';
+    } catch {
+      storedToken = '';
+    }
+    const effective = urlToken || storedToken;
+    if (urlToken) {
+      try {
+        window.sessionStorage.setItem('cg_session_gh_token', urlToken);
+      } catch {
+        // ignore
+      }
+      // Remove token from address bar immediately so it never leaks in screenshots or browser history
+      queryParams.delete('token');
+      hashParams.delete('token');
+      const nextSearch = queryParams.toString() ? `?${queryParams.toString()}` : '';
+      const nextHash = hashParams.toString() ? `#${hashParams.toString()}` : '';
+      window.history.replaceState(null, '', `${window.location.pathname}${nextSearch}${nextHash}`);
+    }
+    if (effective || urlRepo) {
+      Promise.resolve().then(() => {
+        if (effective) {
+          setAuthorship((prev) => ({ ...prev, githubToken: effective }));
+        }
+        if (urlRepo) {
+          setVerifyTarget(urlRepo);
+        }
+      });
+    }
+  }, []);
+
   // Scan & audit state
   const [isScanning, setIsScanning] = useState(false);
   const [events, setEvents] = useState<ScanEvent[]>([]);
@@ -1363,7 +1402,13 @@ export default function Home() {
     if (!clean) return;
     const effectiveToken = (opts?.githubToken || authorship.githubToken || '').trim();
     if (opts?.githubToken) {
-      setAuthorship((prev) => ({ ...prev, githubToken: opts.githubToken!.trim() }));
+      const cleanTok = opts.githubToken.trim();
+      setAuthorship((prev) => ({ ...prev, githubToken: cleanTok }));
+      try {
+        window.sessionStorage.setItem('cg_session_gh_token', cleanTok);
+      } catch {
+        // ignore
+      }
     }
 
     setIsHealing(true);
