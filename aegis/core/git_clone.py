@@ -15,6 +15,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Awaitable, Callable, Dict, List, Optional
+from urllib.parse import quote
 
 import httpx
 
@@ -304,9 +305,12 @@ async def clone_repo_resilient(
         logger.warning(f"Rejected invalid or non-GitHub clone URL: {repo_url}")
         return CloneOutcome(success=False, error="Неверный формат GitHub URL или owner/repo.")
 
-    clean_token = (token or "").strip()
+    raw_token = (token or "").strip()
+    # Guard against malformed tokens (e.g. pasted URLs/colons/spaces) breaking curl's URL parser
+    is_valid_token = bool(raw_token) and not any(ch in raw_token for ch in (":", "/", "@", "\n", "\r", " ", "\t"))
+    clean_token = raw_token if is_valid_token else ""
     safe_url = (
-        f"https://x-access-token:{clean_token}@github.com/{repo_name}.git"
+        f"https://x-access-token:{quote(clean_token, safe='')}@github.com/{repo_name}.git"
         if clean_token
         else f"https://github.com/{repo_name}.git"
     )

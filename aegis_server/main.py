@@ -381,12 +381,26 @@ async def autofix_and_commit_repo(req: RepoAutoFixRequest):
             err_body.update(challenge_info)
         return JSONResponse(status_code=403, content=err_body)
 
+    user_token = (req.github_token or "").strip()
+    if user_token and (
+        len(user_token) < 16
+        or any(ch in user_token for ch in (":", "/", "@", "\n", "\r", " ", "\t"))
+    ):
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": (
+                    "Неверный формат GitHub Token — нужен личный токен вида `ghp_...` или `github_pat_...` "
+                    "(без ссылок и пробелов). Нажми «Создать Token (1 клик)» справа."
+                )
+            },
+        )
+
     scan_sem, _ = _get_scan_primitives()
     work_dir = SCANS_DIR / f"autofix_{uuid.uuid4().hex[:12]}"
     repo_dir = work_dir / "repo"
     async with scan_sem:
         try:
-            user_token = (req.github_token or "").strip()
             clone_token = user_token or (settings.github_token or "")
             outcome = await clone_repo_resilient(repo_name, repo_dir, token=clone_token)
             if not outcome.success:

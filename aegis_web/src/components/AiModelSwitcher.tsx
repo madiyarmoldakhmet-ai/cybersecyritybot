@@ -536,8 +536,21 @@ export function AiModelSwitcher({ onStatusChange, onBackendChange }: AiModelSwit
               </select>
             </div>
 
-            <div className="pixel-panel bg-[var(--color-panel)] p-2.5 space-y-1.5">
+            <div className="pixel-panel bg-[var(--color-panel)] p-2.5 space-y-2">
               <div className="flex items-center justify-between gap-2">
+                <span className="font-mono text-[11px] text-[var(--color-muted-soft)]">
+                  Safari или без Wi-Fi? Открой локальный Mac напрямую:
+                </span>
+                <a
+                  href={normalizeBaseUrl(localUrlInput) || 'http://127.0.0.1:8000'}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="pixel-btn min-h-7 px-2.5 py-0.5 bg-[#47d18c]/15 border-[#47d18c] text-[#5ee8a7] font-mono text-[11px] inline-flex items-center gap-1 shrink-0"
+                >
+                  <span>Открыть Mac ↗</span>
+                </a>
+              </div>
+              <div className="flex items-center justify-between gap-2 pt-1 border-t border-[var(--color-edge)]">
                 <span className="font-mono text-[11px] text-[var(--color-muted-soft)]">
                   Запуск на Mac в 1 команду:
                 </span>
